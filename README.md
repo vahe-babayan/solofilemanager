@@ -94,6 +94,12 @@ Current version: **1.10.0** — see [CHANGELOG.md](CHANGELOG.md)
         </td>
     </tr>
     <tr>
+        <td width="100%" colspan="2">
+            <img src="./screenshots/file-editor.png" alt="View and edit text files in the browser: folder tree, tabs, find and save on the server" width="100%">
+            <br><sub>View and edit text files — folder tree, tabs, line numbers, save on the server</sub>
+        </td>
+    </tr>
+    <tr>
         <td width="50%" valign="top">
             <img src="./screenshots/config-display.png" alt="Configuration: Display tab with items per page" width="100%">
             <br><sub>Configuration: display settings</sub>
