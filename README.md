@@ -6,7 +6,7 @@ Manage files directly from your browser — without installing WordPress, Larave
 
 ### One PHP file. No installation. No database.
 
-Current version: **1.9.0** — see [CHANGELOG.md](CHANGELOG.md)
+Current version: **1.10.0** — see [CHANGELOG.md](CHANGELOG.md)
 
 ## Why SoloFileManager?
 
@@ -15,6 +15,7 @@ Current version: **1.9.0** — see [CHANGELOG.md](CHANGELOG.md)
 - 🔧 Works on shared hosting, VPS and XAMPP
 - 📁 Upload, download, copy, move and rename files
 - 🔍 Find files and folders in all subfolders, by name or text inside files
+- ✏️ View and edit text files in the browser — tabs, a folder tree, find and replace, save on the server (no desktop editor needed)
 - 🔤 Convert text files to UTF-8 (or another encoding), one by one or a whole folder
 - 🗑️ Trash and restore
 - 📦 ZIP compression and extraction
@@ -179,7 +180,8 @@ Current version: **1.9.0** — see [CHANGELOG.md](CHANGELOG.md)
 - Help for masks and regular expressions: "?" next to the fields (Find, Bulk rename, Archive filter, Convert encoding) opens a help popup with the syntax, examples for that place and links to the official docs
 - Change permissions (chmod) for folders and files, including recursive 0755 / 0644 style fixes
 - Convert encoding of text files (selected files, search results, or every text file in a folder with a name mask and "only not UTF-8"): detects BOM, UTF-8, UTF-16 and guesses legacy encodings (Windows-1251, KOI8-R, CP866, Windows-1252, ARMSCII-8), shows the file before and after, converts to UTF-8 or another encoding with optional BOM and LF / CRLF line endings, replacing the file or saving a copy next to it; long lists in pages with a name filter and Check all / none. Needs the `iconv` or `mbstring` PHP extension
-- Upload (large files in parts, with retries on connection problems; asks Replace / Skip / Keep both when names already exist), get info (for several selected items: count, total size with everything inside, file types, modified range, permissions), copy paths
+- View and edit text files in the browser (tabs, folder tree, find / replace, save and save as copy); large or binary files are view-only or refused as appropriate
+- Upload (large files in parts, with retries on connection problems; asks Replace / Skip / Keep both when names already exist), get info (for several selected items: count, total size with everything inside, file types, modified range, permissions; MD5 and SHA-256 for one file; compare two files), copy paths
 - Popups can be moved by dragging their title bar (mouse or touch); double-click the title bar to centre a popup again
 - Download files, or folders and multiple items as ZIP / TAR / TAR.GZ — the browser download starts immediately while the archive is built; failures show the real reason
 - Configuration popup (columns, permissions display, folder-size behavior, heavy file-ops mode)
@@ -229,7 +231,7 @@ The `tests/` folder is for development only (it is not included in release archi
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md). Latest: **1.9.0** — include / exclude filter for Archive, Download as archive and Extract; help for masks and regular expressions; type-ahead in the list; file types in Get info of a folder; Undo after Move to Trash; Convert encoding for any number of files; notes at the bottom centre; fixes for Ctrl / Cmd + click on a folder name and for the sidebar tree folding back.
+See [CHANGELOG.md](CHANGELOG.md). Latest: **1.10.0** — text view and edit with tabs and folder tree; MD5 / SHA-256 and compare-two-files in Get info; session reload on expiry when idle lock is off; folder-size refresh also updates file sizes; editor tree scroll on tab change.
 
 ## License
 

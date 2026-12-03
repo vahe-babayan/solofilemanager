@@ -436,6 +436,48 @@ check('convert: a chosen source the file is not valid in fails and leaves the fi
 check('convert: binary skipped', fmEncodingConvertFile($ed . '/f.bin', $root, 'auto', 'UTF-8', false, 'keep', 'replace')['status'] === 'skipped');
 check('convert: no temp files left', glob($ed . '/.fm-conv-*') === []);
 
+$vf = $ed . '/view';
+mkdir($vf, 0775, true);
+file_put_contents($vf . '/note.txt', "Hello\n");
+$read = fmFileRead($vf . '/note.txt', $root);
+check('view: a small text file is editable UTF-8', ($read['status'] ?? '') === 'success' && $read['text'] === "Hello\n" && $read['editable'] === true && $read['encoding'] === 'ASCII' && $read['eol'] === 'lf' && $read['tail'] === false, json_encode($read));
+$cpView = (string)fmEncodingConvert("Привет\n", 'UTF-8', 'Windows-1251');
+file_put_contents($vf . '/ru.txt', $cpView);
+$read = fmFileRead($vf . '/ru.txt', $root);
+check('view: Windows-1251 comes back as UTF-8', ($read['text'] ?? '') === "Привет\n" && ($read['encoding'] ?? '') === 'Windows-1251' && ($read['editable'] ?? false) === true, json_encode($read));
+$saved = fmFileWrite($vf . '/ru.txt', $root, "Привет!\n", 'Windows-1251', false, 'lf', 'replace');
+check('view: save in the original encoding', ($saved['status'] ?? '') === 'success' && file_get_contents($vf . '/ru.txt') === (string)fmEncodingConvert("Привет!\n", 'UTF-8', 'Windows-1251'), json_encode($saved));
+$copied = fmFileWrite($vf . '/ru.txt', $root, "Привет!\n", 'Windows-1251', false, 'lf', 'copy');
+check('view: save as copy leaves the original', ($copied['new_name'] ?? '') === 'ru (1).txt' && file_get_contents($vf . '/ru (1).txt') === file_get_contents($vf . '/ru.txt'), json_encode($copied));
+file_put_contents($vf . '/bin.dat', str_repeat("\x00\x01\x02\xFF", 40));
+$read = fmFileRead($vf . '/bin.dat', $root);
+check('view: a binary file is refused', ($read['binary'] ?? false) === true && ($read['editable'] ?? true) === false, json_encode($read));
+check('view: a binary file is not written', (fmFileWrite($vf . '/bin.dat', $root, "no\n", 'UTF-8', false, 'lf', 'replace')['status'] ?? '') === 'error');
+$big = str_repeat('x', FM_FILE_VIEW_MAX_BYTES) . "\nLAST-LINE\n";
+file_put_contents($vf . '/big.txt', $big);
+$read = fmFileRead($vf . '/big.txt', $root);
+check('view: over 2 MB shows the end and cannot be edited', ($read['tail'] ?? false) === true && ($read['editable'] ?? true) === false
+    && strpos((string)($read['text'] ?? ''), 'LAST-LINE') !== false && strlen((string)($read['text'] ?? '')) < strlen($big), json_encode(['tail' => $read['tail'] ?? null, 'len' => strlen((string)($read['text'] ?? ''))]));
+check('view: over 2 MB is not saved', (fmFileWrite($vf . '/big.txt', $root, "no\n", 'UTF-8', false, 'lf', 'replace')['status'] ?? '') === 'error' && file_get_contents($vf . '/big.txt') === $big);
+check('view: a file outside the root is refused', (fmFileRead($outside . '/secret.txt', $root)['status'] ?? '') === 'error');
+if (function_exists('symlink') && @symlink($vf . '/note.txt', $vf . '/note-link.txt')) {
+    check('view: a link is refused', (fmFileRead($vf . '/note-link.txt', $root)['status'] ?? '') === 'error');
+}
+unlink($vf . '/big.txt');
+check('view: no temp files left', glob($vf . '/.fm-edit-*') === []);
+
+section('Get info: file checksums');
+$f1 = $root . '/sub/file.txt';
+$h = fmFileContentHashes($f1, $root);
+check('checksums: md5 and sha256 on a file', $h !== null && strlen($h['md5']) === 32 && strlen($h['sha256']) === 64);
+file_put_contents($root . '/sub/file-copy.txt', 'x');
+$cmp = fmTwoFilesContentMatch([$f1, $root . '/sub/file-copy.txt'], $root);
+check('checksums: two files with the same bytes match', $cmp !== null && $cmp['match'] === true);
+file_put_contents($root . '/sub/other.txt', 'y');
+$cmp2 = fmTwoFilesContentMatch([$f1, $root . '/sub/other.txt'], $root);
+check('checksums: different files do not match', $cmp2 !== null && $cmp2['match'] === false);
+check('checksums: folder is skipped', fmFileContentHashes($root . '/sub', $root) === null);
+
 section('Archive jobs and status files');
 check('zip output: files counted, folders and messages not', [
     fmArchiverOutputFile('  adding: docs/report.txt (deflated 61%)'), fmArchiverOutputFile('  adding: docs/ (stored 0%)'),

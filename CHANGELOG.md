@@ -2,6 +2,20 @@
 
 All notable changes to SoloFileManager are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.10.0] - 2026-12-03
+
+### Added
+
+- Text view and edit (`FmFileViewPopup`): one window with tabs; folder tree on the left lists files under each open folder (`FmEditorTree`). Open from Space, the toolbar, context menu, row pencil icon, double-click and Ctrl/Cmd+Enter. Find, replace, wrap, line numbers and a status line; save in place and save as copy; Ctrl/Cmd+S and Ctrl/Cmd+Shift+S (hint on Save as copy); fullscreen with square corners on the title bar and button row; switching tabs keeps unsaved text; closing the window hides it and keeps tabs. Server: `file-read` / `file-write` with encoding, BOM, EOL, a 2 MB view cap, binary refusal and tail preview for oversized files
+- Get info for a single file shows **MD5** and **SHA-256** (`hash_file`). With exactly two regular files selected, a **Compare** row says whether the contents match
+- Session expired without idle lock: a 401 on API requests reloads the page to the login screen instead of a generic "Could not load folder" notice after refresh; idle lock is unchanged (overlay and unlock)
+
+### Changed
+
+- Row actions: edit icon first on text files; Enter still downloads; images and archives keep their own open behaviour
+- File list: the Size column refresh control recalculates every folder on the page and re-reads file sizes from `action=open` for files on the page
+- Text editor: when you change tabs, the folder tree scrolls smoothly to the active file
+
 ## [1.9.0] - 2026-11-09
 
 ### Added

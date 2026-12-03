@@ -3,6 +3,7 @@
 Thumbs.db
 .idea/
 .vscode/
+.cursor/
 
 # Logs
 *.log
@@ -14,12 +15,15 @@ Thumbs.db
 # Test scratch files (tests/run.php)
 /tests/.tmp/
 
-# Browser test sandbox and its helper scripts (delete /ai-test/ before committing)
-/ai-test/
+# Local tooling (scripts, docs, and saved state). Not committed. Also generated test sites and their reports.
 /.ai-tools/
+/.ai-tools-tests/
+/.ai-tools-tests-results/
 
-# Todo (local backlog; not part of the release)
+# Git commit text and terminal commands
+commit.txt
+
+# Todo files
 todo.md
 todo-done.md
 todo-priority.md
-commit.txt

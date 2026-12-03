@@ -8,7 +8,7 @@ declare(strict_types=1);
  */
 
 /** Product version (semver). Shown in UI / server info. */
-const SOLOFILEMANAGER_VERSION = '1.9.0';
+const SOLOFILEMANAGER_VERSION = '1.10.0';
 
 // Set max execution time to 1 day (86400 seconds)
 @set_time_limit(86400);
@@ -4619,6 +4619,173 @@ function fmEncodingConvertFile(string $full, string $rootDir, string $from, stri
     return $res + ['status' => 'converted'] + ($mode === 'copy' ? ['new_name' => basename($dest)] : []);
 }
 
+/** View / edit: the whole file is read only up to this size. */
+const FM_FILE_VIEW_MAX_BYTES = 2097152;
+/** View / edit: last lines shown for a file over the cap (read from the end, not the whole file). */
+const FM_FILE_VIEW_TAIL_LINES = 200;
+/** Bytes read from the end of a large file when taking those lines. */
+const FM_FILE_VIEW_TAIL_BYTES = 524288;
+
+/**
+ * One file for view / edit: ['status' => 'ok', 'path'] or ['status' => 'error', 'msg'].
+ * A link is refused (opening it would follow a target that may sit outside the root).
+ */
+function fmFileViewTarget(string $full, string $rootDir): array {
+    if (fmIsLinkPath($full)) {
+        return ['status' => 'error', 'msg' => 'A link cannot be opened here.'];
+    }
+    if (!is_file($full) || !pathInsideRoot($full, $rootDir)) {
+        return ['status' => 'error', 'msg' => 'File not found'];
+    }
+    return ['status' => 'ok', 'path' => $full];
+}
+
+/**
+ * Last lines of a text file, read from the end. $enc is UTF-8 or ASCII for an 8-bit file.
+ *
+ * @param array{encoding: ?string, bom: int} $detected
+ */
+function fmFileViewTail(string $full, int $size, array $detected): ?string {
+    $enc = $detected['encoding'] === 'ASCII' ? 'UTF-8' : (string)$detected['encoding'];
+    $start = max(0, $size - FM_FILE_VIEW_TAIL_BYTES);
+    if (($enc === 'UTF-16LE' || $enc === 'UTF-16BE') && ($start % 2) !== 0) {
+        $start++;
+    }
+    $raw = (string)@file_get_contents($full, false, null, $start, FM_FILE_VIEW_TAIL_BYTES);
+    if ($start === 0) {
+        $raw = fmEncodingStripBom($raw, $enc);
+    } elseif ($enc === 'UTF-8') {
+        $raw = (string)preg_replace('/^[\x80-\xBF]+/', '', $raw);
+    }
+    $text = fmEncodingConvert($raw, $enc, 'UTF-8');
+    if ($text === null) {
+        return null;
+    }
+    $lines = preg_split('/\r\n|\r|\n/', $text) ?: [];
+    if ($start > 0 && count($lines) > 1) {
+        array_shift($lines);
+    }
+    if (count($lines) > FM_FILE_VIEW_TAIL_LINES) {
+        $lines = array_slice($lines, -FM_FILE_VIEW_TAIL_LINES);
+    }
+    return implode("\n", $lines);
+}
+
+/**
+ * Read one file for the view popup. Text comes back as UTF-8. A binary file (a NUL in the first sample, or
+ * bytes that are not text) is reported and not returned. A file over 2 MB is not loaded whole: the last
+ * 200 lines are returned and it is not editable. Trash and a file that cannot be written are shown, not edited.
+ *
+ * @return array{status: string, msg?: string, binary?: bool, editable?: bool, tail?: bool, text?: string, encoding?: string, bom?: int, eol?: string, size?: int, reason?: string}
+ */
+function fmFileRead(string $full, string $rootDir): array {
+    $target = fmFileViewTarget($full, $rootDir);
+    if ($target['status'] !== 'ok') {
+        return $target;
+    }
+    $full = $target['path'];
+    $size = (int)@filesize($full);
+    $sample = (string)@file_get_contents($full, false, null, 0, FM_ENCODING_SAMPLE_BYTES);
+    $detected = fmDetectEncoding($sample, $size > strlen($sample));
+    if ($detected['encoding'] === null) {
+        return ['status' => 'success', 'binary' => true, 'editable' => false, 'size' => $size];
+    }
+    $enc = $detected['encoding'] === 'ASCII' ? 'UTF-8' : $detected['encoding'];
+    $inTrash = fmIsUnderTrashTree($full, $rootDir);
+    $writable = !$inTrash && is_writable($full);
+    $base = [
+        'status'   => 'success',
+        'binary'   => false,
+        'size'     => $size,
+        'encoding' => $detected['encoding'],
+        'bom'      => $detected['bom'] > 0 ? 1 : 0,
+    ];
+    if ($size > FM_FILE_VIEW_MAX_BYTES) {
+        $tail = fmFileViewTail($full, $size, $detected);
+        if ($tail === null) {
+            return ['status' => 'error', 'msg' => 'Could not read the end of this file.'];
+        }
+        return $base + ['editable' => false, 'tail' => true, 'text' => $tail, 'eol' => fmDetectEol($tail)];
+    }
+    $data = @file_get_contents($full);
+    if ($data === false) {
+        return ['status' => 'error', 'msg' => 'Could not read the file.'];
+    }
+    $utf8 = fmEncodingConvert(fmEncodingStripBom($data, $enc), $enc, 'UTF-8');
+    if ($utf8 === null) {
+        return ['status' => 'error', 'msg' => 'This file is not valid ' . $detected['encoding'] . '.'];
+    }
+    $reason = $inTrash ? 'trash' : ($writable ? '' : 'readonly');
+    return $base + [
+        'editable' => $writable,
+        'tail'     => false,
+        'text'     => $utf8,
+        'eol'      => fmDetectEol($utf8),
+        'reason'   => $reason,
+    ];
+}
+
+/**
+ * Write UTF-8 text back in $encoding (ASCII is saved as UTF-8), in place or as "name (1).ext" next to the file.
+ * Refuses a link, a binary, Trash, a file over 2 MB, and text that does not fit in the encoding or in the cap.
+ *
+ * @return array{status: string, msg?: string, new_name?: string}
+ */
+function fmFileWrite(string $full, string $rootDir, string $text, string $encoding, bool $bom, string $eol, string $mode): array {
+    $target = fmFileViewTarget($full, $rootDir);
+    if ($target['status'] !== 'ok') {
+        return $target;
+    }
+    $full = $target['path'];
+    if (fmIsUnderTrashTree($full, $rootDir)) {
+        return ['status' => 'error', 'msg' => 'Files in Trash cannot be edited.'];
+    }
+    $size = (int)@filesize($full);
+    if ($size > FM_FILE_VIEW_MAX_BYTES) {
+        return ['status' => 'error', 'msg' => 'This file is larger than 2 MB and cannot be edited.'];
+    }
+    $sample = (string)@file_get_contents($full, false, null, 0, FM_ENCODING_SAMPLE_BYTES);
+    if (fmDetectEncoding($sample, $size > strlen($sample))['encoding'] === null) {
+        return ['status' => 'error', 'msg' => 'This file is not text.'];
+    }
+    $to = $encoding === 'ASCII' ? 'UTF-8' : $encoding;
+    if (fmEncodingName($to) === null) {
+        return ['status' => 'error', 'msg' => 'This server cannot save this encoding.'];
+    }
+    $eolOut = in_array($eol, ['lf', 'crlf'], true) ? $eol : 'keep';
+    $out = fmEncodingConvert(fmEolConvert($text, $eolOut), 'UTF-8', $to);
+    if ($out === null) {
+        return ['status' => 'error', 'msg' => 'Some characters do not exist in ' . $to . '.'];
+    }
+    if ($bom) {
+        $out = fmEncodingBom($to) . $out;
+    }
+    if (strlen($out) > FM_FILE_VIEW_MAX_BYTES) {
+        return ['status' => 'error', 'msg' => 'The text is larger than 2 MB.'];
+    }
+    $dir = dirname($full);
+    $copy = $mode === 'copy';
+    $taken = [];
+    $dest = $copy ? $dir . '/' . fmNextDuplicateBasename($dir, basename($full), $taken) : $full;
+    if (!pathInsideRoot($dest, $rootDir)) {
+        return ['status' => 'error', 'msg' => 'Invalid path'];
+    }
+    $tmp = $dir . '/.fm-edit-' . bin2hex(random_bytes(6)) . '.tmp';
+    if (@file_put_contents($tmp, $out) !== strlen($out)) {
+        @unlink($tmp);
+        return ['status' => 'error', 'msg' => 'Could not write in the folder.'];
+    }
+    $perms = @fileperms($full);
+    if ($perms !== false) {
+        @chmod($tmp, $perms & 0777);
+    }
+    if (!@rename($tmp, $dest)) {
+        @unlink($tmp);
+        return ['status' => 'error', 'msg' => 'Could not save the file.'];
+    }
+    return ['status' => 'success'] + ($copy ? ['new_name' => basename($dest)] : []);
+}
+
 /** Find / scan encoding filter: 'text' = any text file, 'not_utf8' = neither UTF-8 nor ASCII, or one encoding (UTF-8 includes ASCII). */
 function fmSearchEncodingMatches(string $want, string $got): bool {
     if ($want === 'text') {
@@ -5486,6 +5653,54 @@ function fmInfoTypes(array $counts, array $sizes = []): array {
     }
     usort($list, static fn(array $a, array $b): int => $b[1] <=> $a[1] ?: strcmp($a[0], $b[0]));
     return array_slice($list, 0, 500);
+}
+
+/**
+ * MD5 and SHA-256 for a regular file inside the root (not a link). null when the file cannot be read.
+ *
+ * @return array{md5: string, sha256: string}|null
+ */
+function fmFileContentHashes(string $path, string $rootDir): ?array {
+    $path = normPath($path);
+    if ($path === '' || fmIsLinkPath($path) || !is_file($path)) {
+        return null;
+    }
+    $real = safeRealpath($path);
+    if ($real === false || !pathInsideRoot($real, $rootDir)) {
+        return null;
+    }
+    $md5 = @hash_file('md5', $real);
+    $sha = @hash_file('sha256', $real);
+    if ($md5 === false || $sha === false) {
+        return null;
+    }
+    return ['md5' => $md5, 'sha256' => $sha];
+}
+
+/**
+ * When exactly two paths are regular files, say whether their contents are the same (MD5 + SHA-256).
+ *
+ * @param list<string> $paths
+ * @return array{match: bool, size_a: int, size_b: int}|null
+ */
+function fmTwoFilesContentMatch(array $paths, string $rootDir): ?array {
+    if (count($paths) !== 2) {
+        return null;
+    }
+    $p0 = normPath($paths[0]);
+    $p1 = normPath($paths[1]);
+    $h0 = fmFileContentHashes($p0, $rootDir);
+    $h1 = fmFileContentHashes($p1, $rootDir);
+    if ($h0 === null || $h1 === null) {
+        return null;
+    }
+    $r0 = safeRealpath($p0);
+    $r1 = safeRealpath($p1);
+    return [
+        'match'  => hash_equals($h0['sha256'], $h1['sha256']),
+        'size_a' => $r0 !== false ? (int)(@filesize($r0) ?: 0) : 0,
+        'size_b' => $r1 !== false ? (int)(@filesize($r1) ?: 0) : 0,
+    ];
 }
 
 /**
@@ -6767,6 +6982,13 @@ if (isset($_GET['action']) && $_GET['action'] === 'get-info' && isset($_GET['pat
     }
     if (!$isDir && !$outside) {
         $out['encoding'] = fmEncodingFileInfo($link !== null ? $linkPath : $path, $ROOT_DIR);
+        if (!$link) {
+            $hashes = fmFileContentHashes($path, $ROOT_DIR);
+            if ($hashes !== null) {
+                $out['md5'] = $hashes['md5'];
+                $out['sha256'] = $hashes['sha256'];
+            }
+        }
     }
     jsonOut($out);
 }
@@ -6800,6 +7022,10 @@ if (isset($_POST['action']) && $_POST['action'] === 'get-info-multi' && isset($_
             $send(['n' => $n, 'total' => $total, 'scanned' => $scanned]);
         }
     });
+    $compare = fmTwoFilesContentMatch($paths, $ROOT_DIR);
+    if ($compare !== null) {
+        $info['contents_compare'] = $compare;
+    }
     $send(['done' => true, 'info' => $info]);
     exit;
 }
@@ -8718,6 +8944,38 @@ if (isset($_POST['action']) && $_POST['action'] === 'chmod' && isset($_POST['in'
     ]);
 }
 
+if (isset($_POST['action']) && $_POST['action'] === 'file-read' && isset($_POST['in'], $_POST['name'])) {
+    $dir = fmRequestFolder($ROOT_DIR);
+    if ($dir === null) {
+        jsonOut(['status' => 'error', 'msg' => 'Invalid folder']);
+    }
+    $name = fmRequestItemName($_POST['name']);
+    if ($name === null) {
+        jsonOut(['status' => 'error', 'msg' => 'Invalid name']);
+    }
+    jsonOut(fmFileRead($dir . '/' . $name, $ROOT_DIR));
+}
+
+if (isset($_POST['action']) && $_POST['action'] === 'file-write' && isset($_POST['in'], $_POST['name'], $_POST['text'])) {
+    $dir = fmRequestFolder($ROOT_DIR);
+    if ($dir === null) {
+        jsonOut(['status' => 'error', 'msg' => 'Invalid folder']);
+    }
+    $name = fmRequestItemName($_POST['name']);
+    if ($name === null) {
+        jsonOut(['status' => 'error', 'msg' => 'Invalid name']);
+    }
+    $encoding = (string)($_POST['encoding'] ?? 'UTF-8');
+    $eol = (string)($_POST['eol'] ?? 'keep');
+    $mode = (($_POST['mode'] ?? 'replace') === 'copy') ? 'copy' : 'replace';
+    $result = fmFileWrite($dir . '/' . $name, $ROOT_DIR, (string)$_POST['text'], $encoding, (string)($_POST['bom'] ?? '0') === '1', $eol, $mode);
+    if ($result['status'] === 'success' && isset($result['new_name'])) {
+        $slash = strrpos($name, '/');
+        $result['new_name'] = $slash === false ? $result['new_name'] : substr($name, 0, $slash + 1) . $result['new_name'];
+    }
+    jsonOut($result);
+}
+
 if (isset($_POST['action']) && in_array($_POST['action'], ['encoding-info', 'encoding-preview', 'encoding-convert'], true)) {
     $dir = fmRequestFolder($ROOT_DIR);
     if ($dir === null) {
@@ -9826,33 +10084,33 @@ html:has(.fm-table-wrapper) body {
 }
 
 /*
- * Narrow list: the other columns have fixed widths (48 + 124 + 80 + 148 + 80 + 152 = 632 px), so Name would
+ * Narrow list: the other columns have fixed widths (48 + 124 + 80 + 148 + 80 + 184 = 664 px), so Name would
  * shrink to a few characters. Hide the less important columns one by one to keep Name at about 220 px.
- * Trash has a wider Actions column (+32 px).
+ * Actions fits five icons (View, Download, Extract, Rename, Delete). Trash uses the same width.
  */
 /* With the optional Encoding column (108 px, turned on by the user) Name may go down to about 190 px; then Perms
    goes first, then Encoding. */
-@container fm-list (max-width: 930px) {
+@container fm-list (max-width: 962px) {
     .fm-table--with-encoding th.fm-table-col-permissions,
     .fm-table--with-encoding td.fm-table-col-permissions { display: none; }
 }
-@container fm-list (max-width: 850px) {
+@container fm-list (max-width: 882px) {
     .fm-table th.fm-table-col-encoding,
     .fm-table td.fm-table-col-encoding { display: none; }
 }
-@container fm-list (max-width: 852px) {
+@container fm-list (max-width: 884px) {
     .fm-table th.fm-table-col-permissions,
     .fm-table td.fm-table-col-permissions { display: none; }
 }
-@container fm-list (max-width: 772px) {
+@container fm-list (max-width: 804px) {
     .fm-table th.fm-table-col-type,
     .fm-table td.fm-table-col-type { display: none; }
 }
-@container fm-list (max-width: 692px) {
+@container fm-list (max-width: 724px) {
     .fm-table th.fm-table-col-mtime,
     .fm-table td.fm-table-col-mtime { display: none; }
 }
-@container fm-list (max-width: 540px) {
+@container fm-list (max-width: 572px) {
     .fm-table th.fm-table-col-actions,
     .fm-table td.fm-table-col-actions { display: none; }
 }
@@ -9982,6 +10240,258 @@ body.fm-popup-dragging * {
 }
 .fm-popup-container .fm-popup-content > p:first-child {
     margin-top: 0;
+}
+.fm-file-view-popup .fm-file-view-meta,
+.fm-file-view-popup .fm-file-view-status {
+    margin: 0 0 8px;
+    font-size: 12px;
+    color: #555;
+}
+.fm-file-view-popup .fm-file-view-status {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin: 6px 0 0;
+}
+.fm-file-view-popup .fm-file-view-status-actions {
+    display: flex;
+    gap: 6px;
+    flex: 0 0 auto;
+}
+.fm-file-view-popup .fm-file-view-find {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 8px;
+}
+.fm-file-view-popup [hidden] {
+    display: none !important;
+}
+.fm-file-view-popup .fm-file-view-find input {
+    flex: 1 1 140px;
+    min-width: 0;
+    font-size: 13px;
+    padding: 4px 6px;
+    border: 1px solid rgba(0, 0, 0, .2);
+    border-radius: 4px;
+}
+.fm-file-view-popup .fm-file-view-tool {
+    font-size: 12px;
+    padding: 3px 8px;
+    border: 1px solid rgba(0, 0, 0, .2);
+    border-radius: 4px;
+    background: #fff;
+    color: inherit;
+    cursor: pointer;
+}
+.fm-file-view-popup .fm-file-view-tool[aria-pressed="true"] {
+    background: var(--main-color);
+    color: #fff;
+    border-color: transparent;
+}
+.fm-file-view-popup .fm-file-view-find-count {
+    font-size: 12px;
+    color: #555;
+    min-width: 5.5em;
+}
+.fm-file-view-popup .fm-file-view-body {
+    display: flex;
+    flex: 1 1 auto;
+    height: auto;
+    min-height: 0;
+    border: 1px solid rgba(0, 0, 0, .12);
+    border-radius: 4px;
+    overflow: hidden;
+    background: #fff;
+}
+.fm-file-view-popup .fm-file-view-gutter,
+.fm-file-view-popup .fm-file-view-text,
+.fm-file-view-popup textarea.fm-file-view-edit {
+    margin: 0;
+    min-width: 0;
+    min-height: 0;
+    box-sizing: border-box;
+    padding: 8px;
+    overflow: auto;
+    white-space: pre;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    line-height: 18px;
+    tab-size: 4;
+}
+.fm-file-view-popup .fm-file-view-gutter {
+    flex: 0 0 auto;
+    overflow: hidden;
+    text-align: right;
+    color: #888;
+    background: #f3f3f3;
+    border-right: 1px solid rgba(0, 0, 0, .08);
+    user-select: none;
+}
+.fm-file-view-popup .fm-file-view-text,
+.fm-file-view-popup textarea.fm-file-view-edit {
+    flex: 1 1 auto;
+    width: auto;
+    height: 100%;
+    border: 0;
+    border-radius: 0;
+    background: #f7f7f7;
+    color: inherit;
+}
+.fm-file-view-popup textarea.fm-file-view-edit {
+    resize: none;
+    background: #fff;
+}
+.fm-file-view-popup.fm-file-view-wrap .fm-file-view-gutter {
+    display: none;
+}
+.fm-file-view-popup.fm-file-view-wrap .fm-file-view-text,
+.fm-file-view-popup.fm-file-view-wrap textarea.fm-file-view-edit {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.fm-file-view-popup .fm-popup-container .fm-buttons [data-fm-popup-btn="Save as copy"] {
+    background-color: var(--main-color);
+}
+.fm-file-view-popup .fm-popup-container {
+    height: min(760px, calc(100vh - 40px));
+    width: min(1100px, 94vw);
+}
+.fm-file-view-popup .fm-popup-content {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding: 12px 14px;
+}
+.fm-file-view-popup .fm-file-view-layout {
+    display: flex;
+    align-items: stretch;
+    gap: 12px;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+}
+.fm-file-view-popup .fm-file-view-side {
+    flex: 0 0 250px;
+    min-width: 0;
+    min-height: 0;
+    overflow: auto;
+    border-right: 1px solid rgba(0, 0, 0, .08);
+    font-size: 13px;
+}
+.fm-file-view-popup .fm-file-view-tree {
+    min-height: 100%;
+}
+.fm-file-view-popup .fm-tree-file .bi {
+    color: #666;
+    flex-shrink: 0;
+}
+.fm-file-view-popup .fm-file-view-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+.fm-file-view-popup .fm-file-view-main-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.fm-file-view-popup .fm-file-view-main-body.is-busy .fm-file-view-body,
+.fm-file-view-popup .fm-file-view-main-body.is-busy .fm-file-view-meta,
+.fm-file-view-popup .fm-file-view-main-body.is-busy .fm-file-view-status {
+    opacity: .45;
+}
+.fm-file-view-popup .fm-popup-header {
+    padding-right: 76px;
+}
+.fm-file-view-popup .fm-file-view-full {
+    position: absolute;
+    top: 50%;
+    right: 40px;
+    width: 30px;
+    height: 30px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: #fff;
+    cursor: pointer;
+    transform: translateY(-50%);
+    font-size: 16px;
+    line-height: 30px;
+}
+.fm-file-view-popup.fm-file-view-fullscreen .fm-popup-container {
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100% !important;
+    height: 100%;
+    max-width: none !important;
+    max-height: none;
+    transform: none;
+    border-radius: 0;
+}
+.fm-file-view-popup.fm-file-view-fullscreen .fm-popup-header {
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+}
+.fm-file-view-popup.fm-file-view-fullscreen .fm-popup-container .fm-buttons {
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+}
+.fm-file-view-popup .fm-file-view-tabs {
+    display: flex;
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+    gap: 4px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    margin: 0 0 8px;
+}
+.fm-file-view-popup .fm-file-view-tab {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 6px;
+    max-width: 180px;
+    border: 1px solid rgba(0, 0, 0, .15);
+    background: #f3f3f3;
+    border-radius: 4px 4px 0 0;
+    padding: 4px 6px 4px 8px;
+    font-size: 12px;
+    cursor: pointer;
+}
+.fm-file-view-popup .fm-file-view-tab.is-active {
+    background: #fff;
+}
+.fm-file-view-popup .fm-file-view-tab-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.fm-file-view-popup .fm-file-view-tab-dirty {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--main-color);
+    flex: 0 0 auto;
+}
+.fm-file-view-popup .fm-file-view-tab-x {
+    border: 0;
+    background: transparent;
+    color: #666;
+    cursor: pointer;
+    padding: 0 2px;
+    font-size: 14px;
+    line-height: 1;
 }
 /* .fm-popup-container .fm-popup-content > p + p {
     margin-top: 1em;
@@ -12574,7 +13084,7 @@ button.fm-popup-action-button.fm-popup-btn-disabled,
 
 .fm-table th.fm-table-col-actions,
 .fm-table td.fm-table-col-actions {
-    width: 152px;
+    width: 184px;
     text-align: center;
 }
 
@@ -14710,6 +15220,16 @@ function shortenMiddle(str, maxLen) {
  *   requireAuthFetch('/api/data', { method: 'GET' }) // returns the response
  *   requireAuthFetch('/api/data', { method: 'GET' }) // throws an error if the response status is 401
  */
+/** One reload toward the login page when the session has ended and idle lock is off. */
+let fmAuthReloginPending = false;
+function fmReloginAfterExpiredSession() {
+    if (fmAuthReloginPending) return;
+    if (typeof enable_auth !== 'undefined' && !enable_auth) return;
+    if (document.getElementById('fm-login-input')) return;
+    fmAuthReloginPending = true;
+    location.reload();
+}
+
 function requireAuthFetch(url, opts) {
     return fetch(url, opts).then(async (r) => {
         if (r.status === 401) {
@@ -14892,7 +15412,10 @@ const FmIdleLock = (function () {
     }
 
     function handleUnauthorized() {
-        if (!enabled) return;
+        if (!enabled) {
+            fmReloginAfterExpiredSession();
+            return;
+        }
         if (!locked) showOverlay();
     }
 
@@ -14989,7 +15512,16 @@ const FmIdleLock = (function () {
 })();
 
 function fmIdleHandleUnauthorized() {
-    if (FmIdleLock && typeof FmIdleLock.handleUnauthorized === 'function') FmIdleLock.handleUnauthorized();
+    let idleOn = false;
+    if (typeof fm_idle_timeout_minutes !== 'undefined') {
+        const mins = parseInt(fm_idle_timeout_minutes, 10);
+        idleOn = (mins === 15 || mins === 30 || mins === 60 || mins === 120);
+    }
+    if (idleOn && FmIdleLock && typeof FmIdleLock.handleUnauthorized === 'function') {
+        FmIdleLock.handleUnauthorized();
+        return;
+    }
+    fmReloginAfterExpiredSession();
 }
 
 /* ===== Popup layer ===== */
@@ -15332,6 +15864,7 @@ class FmPopup {
             && e.target.closest('button, a, input, select, textarea, .fm-popup-close, [role="button"]'));
         let drag = null;
         header.addEventListener('pointerdown', (e) => {
+            if (root.classList.contains('fm-file-view-fullscreen')) return;
             if (e.button !== 0 || onControl(e) || !this.containerEl) return;
             e.preventDefault();
             const r = this.containerEl.getBoundingClientRect();
@@ -15352,6 +15885,7 @@ class FmPopup {
         header.addEventListener('pointerup', stop);
         header.addEventListener('pointercancel', stop);
         header.addEventListener('dblclick', (e) => {
+            if (root.classList.contains('fm-file-view-fullscreen')) return;
             if (!onControl(e)) this._recentre();
         });
     }
@@ -15456,6 +15990,8 @@ class FmPopup {
         this._moved = false;
 
         setTimeout(() => {
+            // A popup shown again before the fade ends must stay open.
+            if (this.isVisible) return;
             if (this.el) {
                 this.el.classList.remove('show');
                 if (this.options.onAfterHide) {
@@ -17897,6 +18433,1198 @@ class FmRenamePopup extends FmPopup {
 }
 
 /**
+ * FmFileViewPopup – read one text file, then edit it in a plain text area.
+ *
+ * The server returns the text as UTF-8. Edit is the primary button while reading a file that can be changed.
+ * Save becomes the primary button once editing starts. Save as copy writes a new file next to it. A binary,
+ * a file over 2 MB, a Trash file, or a file that is not writable stays read-only (a large file shows its last lines).
+ * Pass startEditing to open the text area as soon as the file loads.
+ * One window holds every open file as a tab. The left side is the same folder tree as the main window, with each folder's files under it.
+ * Closing the window keeps those tabs. A tab closes only from its own close control.
+ * {@link FmFileViewPopup.open} reuses that window.
+ *
+ * @example
+ *   FmFileViewPopup.open({ name: 'notes.txt', inFolder: 'docs', ajaxUrl: '/fm.php' });
+ */
+class FmFileViewPopup extends FmPopup {
+    /**
+     * @param {Object} options
+     * @param {string} options.name - File name, or a path below inFolder for a search result
+     * @param {string} options.inFolder - Folder of the file, relative to the file manager root
+     * @param {string} options.ajaxUrl
+     * @param {string} [options.rootDir] - File manager root, so the side list can open a folder
+     * @param {boolean} [options.startEditing] - Open the text area when the file can be changed
+     * @param {(savedName: string) => void} [options.onSaved] - After a successful save; the new name when it was a copy
+     */
+    constructor(options = {}) {
+        const { name, inFolder, ajaxUrl, onSaved, startEditing, rootDir, ...rest } = options;
+        const base = String(name || '').split('/').pop();
+        super({
+            title: base || 'View',
+            className: 'fm-file-view-popup',
+            content: '<div class="fm-info-loading ta-c"><span class="fm-spinner"></span> Loading\u2026</div>',
+            maxWidth: '1100px',
+            buttons: [
+                { label: 'Close', close: true },
+                { label: 'Edit', primary: true, close: false, onClick: () => this._startEdit() },
+                { label: 'Save as copy', close: false, onClick: () => this._save('copy') },
+                { label: 'Save', close: false, onClick: () => this._save('replace') },
+            ],
+            ...rest
+        });
+        this._name = String(name || '');
+        this._inFolder = inFolder || '';
+        this._ajaxUrl = ajaxUrl;
+        this._rootDir = rootDir || '';
+        this._onSaved = onSaved || null;
+        this._startEditing = !!startEditing;
+        this._meta = null;
+        this._editing = false;
+        this._baseline = '';
+        this._closing = false;
+        this._confirming = false;
+        this._wrap = false;
+        this._findOpen = false;
+        this._findQuery = '';
+        this._replaceQuery = '';
+        this._findIndex = 0;
+        this._matches = [];
+        this._lineCount = 0;
+        this._docs = [];
+        this._active = 0;
+        this._tree = null;
+        this._treeLoaded = false;
+        this._scrollTreeToFile = false;
+        this._treeScrollKey = '';
+        this._treeScrollTimer = null;
+        this._parked = false;
+        const doc = this._blankDoc(this._name, this._inFolder, this._startEditing);
+        this._docs = [doc];
+        this._apply(doc);
+        this._showBtns([]);
+        this.options.onAfterShow = () => {
+            if (this._editing) {
+                const area = this.querySelector('textarea.fm-file-view-edit');
+                if (area) area.focus();
+            }
+        };
+        if (this.el) {
+            this.el.addEventListener('click', (e) => this._onEditorClick(e));
+            this.el.addEventListener('input', (e) => this._onEditorInput(e));
+            this.el.addEventListener('keydown', (e) => this._onEditorKeydown(e));
+            this.el.addEventListener('keyup', (e) => this._onEditorCaret(e));
+            this.el.addEventListener('mouseup', (e) => this._onEditorCaret(e));
+            this.el.addEventListener('scroll', (e) => this._onEditorScroll(e), true);
+        }
+        this._ensureShell();
+        this._ensureFullscreenBtn();
+        this._ensureCopyHint();
+    }
+
+    /** "Ctrl + Shift + S" under Save as copy. On a Mac the same keys show with ⌘. */
+    static copyShortcutLabel() {
+        try {
+            if (typeof navigator !== 'undefined') {
+                const p = navigator.platform || '';
+                const ua = navigator.userAgent || '';
+                if (/Mac|iPhone|iPad|iPod/i.test(p) || /Mac OS/i.test(ua)) return '\u2318 + Shift + S';
+            }
+        } catch (e) { /* ignore */ }
+        return 'Ctrl + Shift + S';
+    }
+
+    _ensureCopyHint() {
+        const btn = this._btn('Save as copy');
+        if (!btn || btn.querySelector('.fm-popup-btn-kbd')) return;
+        const kbd = document.createElement('span');
+        kbd.className = 'fm-popup-btn-kbd';
+        kbd.setAttribute('aria-hidden', 'true');
+        kbd.textContent = FmFileViewPopup.copyShortcutLabel();
+        btn.appendChild(kbd);
+    }
+
+    /**
+     * Open a file in the editor window. A window that is already open gains a tab, or selects the file's tab.
+     * @param {Object} options - Same fields as the constructor
+     * @returns {FmFileViewPopup}
+     */
+    static open(options = {}) {
+        const cur = FmFileViewPopup._current;
+        if (cur && cur.el && !cur._closing) {
+            if (options.rootDir) cur._rootDir = options.rootDir;
+            if (options.ajaxUrl) cur._ajaxUrl = options.ajaxUrl;
+            if (options.onSaved) cur._onSaved = options.onSaved;
+            if (!cur.isVisible) FmPopup.prototype.show.call(cur);
+            cur._parked = false;
+            cur._openDoc(options);
+            return cur;
+        }
+        const popup = new FmFileViewPopup(options);
+        FmFileViewPopup._current = popup;
+        popup.show();
+        return popup;
+    }
+
+    /** @override Opens once the file is loaded (or after a short wait with the loading line). */
+    show() {
+        this.showWhenReady(this._load());
+    }
+
+    _blankDoc(name, inFolder, startEditing) {
+        return {
+            name: String(name || ''),
+            inFolder: inFolder || '',
+            startEditing: !!startEditing,
+            meta: null,
+            text: null,
+            editing: false,
+            baseline: '',
+            baselineReady: false,
+            wrap: false,
+            findOpen: false,
+            findQuery: '',
+            replaceQuery: '',
+            findIndex: 0,
+        };
+    }
+
+    /** Copy one open file onto the fields the editor already uses. */
+    _apply(doc) {
+        if (!doc) return;
+        this._name = doc.name;
+        this._inFolder = doc.inFolder;
+        this._startEditing = !!doc.startEditing;
+        this._meta = doc.meta;
+        if (this._meta && doc.text != null) this._meta.text = doc.text;
+        this._editing = !!doc.editing;
+        this._baseline = doc.baseline || '';
+        this._wrap = !!doc.wrap;
+        this._findOpen = !!doc.findOpen;
+        this._findQuery = doc.findQuery || '';
+        this._replaceQuery = doc.replaceQuery || '';
+        this._findIndex = doc.findIndex || 0;
+        this._lineCount = 0;
+        this._matches = [];
+    }
+
+    /** Remember the text, find box, and edit state of the file on screen. */
+    _capture() {
+        const doc = this._docs[this._active];
+        if (!doc) return;
+        const area = this.querySelector('textarea.fm-file-view-edit');
+        const q = this.querySelector('.fm-file-view-find-q');
+        const r = this.querySelector('.fm-file-view-find-r');
+        if (area && this._editing) doc.text = area.value;
+        if (q) doc.findQuery = q.value;
+        if (r) doc.replaceQuery = r.value;
+        doc.editing = this._editing;
+        doc.baseline = this._baseline;
+        doc.wrap = this._wrap;
+        doc.findOpen = this._findOpen;
+        doc.findIndex = this._findIndex;
+        doc.meta = this._meta;
+        doc.startEditing = !!this._startEditing;
+        if (doc.meta && doc.editing && doc.text != null) doc.meta.text = doc.text;
+    }
+
+    _openDoc(options = {}) {
+        const name = String(options.name || '');
+        const inFolder = options.inFolder || '';
+        const startEditing = !!options.startEditing;
+        const key = this._docKey(inFolder, name);
+        const idx = this._docs.findIndex((d) => d && this._docKey(d.inFolder, d.name) === key);
+        if (idx >= 0) {
+            if (startEditing) this._docs[idx].startEditing = true;
+            this._selectTab(idx);
+            return;
+        }
+        this._capture();
+        const doc = this._blankDoc(name, inFolder, startEditing);
+        this._docs.push(doc);
+        this._active = this._docs.length - 1;
+        this._apply(doc);
+        this._showLoading();
+        this._syncPaneToActive();
+        this._load();
+    }
+
+    _selectTab(i) {
+        const doc = this._docs[i];
+        if (!doc) return;
+        if (i === this._active) {
+            if (doc.startEditing && this._meta && this._meta.editable && !this._editing) this._startEdit();
+            return;
+        }
+        this._capture();
+        this._active = i;
+        this._apply(doc);
+        if (!this._meta) {
+            this._showLoading();
+            this._syncPaneToActive();
+            this._load();
+            return;
+        }
+        this._render(!!this._editing);
+        if (doc.startEditing && this._meta.editable && !this._editing) this._startEdit();
+    }
+
+    _btn(label) {
+        if (!this.el) return null;
+        return Array.from(this.el.querySelectorAll('[data-fm-popup-btn]')).find((b) => b.getAttribute('data-fm-popup-btn') === label) || null;
+    }
+
+    /** Show these buttons and disable the rest of Edit / Save / Save as copy (Close stays). */
+    _showBtns(labels) {
+        ['Edit', 'Save as copy', 'Save'].forEach((label) => {
+            const btn = this._btn(label);
+            if (!btn) return;
+            const on = labels.indexOf(label) !== -1;
+            btn.hidden = !on;
+            btn.disabled = !on;
+            btn.style.display = on ? '' : 'none';
+        });
+    }
+
+    _setContent(html) {
+        const contentEl = this.el && this.el.querySelector('.fm-popup-content');
+        if (contentEl) contentEl.innerHTML = html;
+    }
+
+    _ensureTree() {
+        if (this._tree || !this._rootDir) return;
+        const el = this.querySelector('.fm-file-view-tree');
+        if (!el || typeof FmEditorTree !== 'function') return;
+        const editor = this;
+        this._tree = new FmEditorTree({
+            el: el,
+            ajaxUrl: this._ajaxUrl,
+            rootDir: this._rootDir,
+            onNodeClick: (path) => editor._tree.openFolder(path),
+            onFileClick: (folder, name) => editor._openTreeFile(folder, name),
+        });
+        this._tree._onFilesPainted = () => editor._markOpenFile();
+    }
+
+    _ensureShell() {
+        if (this.querySelector('.fm-file-view-layout')) return;
+        this._setContent(
+            '<div class="fm-file-view-layout">' +
+                '<div class="fm-file-view-side">' +
+                    '<div class="fm-file-view-tree"></div>' +
+                '</div>' +
+                '<div class="fm-file-view-main">' +
+                    '<div class="fm-file-view-tabs"></div>' +
+                    '<div class="fm-file-view-main-body"></div>' +
+                '</div>' +
+            '</div>'
+        );
+        this._ensureTree();
+        this._bindTabWheel();
+    }
+
+    /** A vertical or horizontal wheel moves the tab strip sideways. */
+    _bindTabWheel() {
+        const bar = this.querySelector('.fm-file-view-tabs');
+        if (!bar || bar.dataset.wheelBound) return;
+        bar.dataset.wheelBound = '1';
+        bar.addEventListener('wheel', (e) => {
+            if (bar.scrollWidth <= bar.clientWidth) return;
+            let delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+            if (e.deltaMode === 1) delta *= 16;
+            else if (e.deltaMode === 2) delta *= bar.clientWidth;
+            if (!delta) return;
+            e.preventDefault();
+            bar.scrollLeft += delta;
+        }, { passive: false });
+    }
+
+    _editorReady() {
+        return !!this.querySelector('.fm-file-view-body, .fm-file-view-meta');
+    }
+
+    /**
+     * The first file shows the loading line. A later file keeps the text that is already on screen and dims it.
+     */
+    _showLoading() {
+        this._ensureShell();
+        const base = String(this._name || '').split('/').pop();
+        if (base) this.setTitle(base);
+        this._renderTabs();
+        const main = this.querySelector('.fm-file-view-main-body');
+        if (!main) return;
+        if (!this._editorReady()) {
+            main.classList.remove('is-busy');
+            main.innerHTML = '<div class="fm-info-loading ta-c"><span class="fm-spinner"></span> Loading\u2026</div>';
+            return;
+        }
+        main.classList.add('is-busy');
+    }
+
+    _clearBusy() {
+        const main = this.querySelector('.fm-file-view-main-body');
+        if (main) main.classList.remove('is-busy');
+    }
+
+    /** Full screen sits just left of the window close control. */
+    _ensureFullscreenBtn() {
+        const header = this.el && this.el.querySelector('.fm-popup-header');
+        const close = header && header.querySelector('.fm-popup-close');
+        if (!header || !close || header.querySelector('.fm-file-view-full')) return;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'fm-file-view-full';
+        btn.title = 'Full screen';
+        btn.setAttribute('aria-label', 'Full screen');
+        btn.innerHTML = '<i class="bi bi-arrows-fullscreen" aria-hidden="true"></i>';
+        btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            this._toggleFullscreen();
+        });
+        close.before(btn);
+    }
+
+    _toggleFullscreen() {
+        if (!this.el) return;
+        const on = this.el.classList.toggle('fm-file-view-fullscreen');
+        const btn = this.querySelector('.fm-file-view-full');
+        const icon = btn && btn.querySelector('i');
+        if (icon) icon.className = on ? 'bi bi-fullscreen-exit' : 'bi bi-arrows-fullscreen';
+        if (btn) {
+            const label = on ? 'Exit full screen' : 'Full screen';
+            btn.title = label;
+            btn.setAttribute('aria-label', label);
+        }
+        this._recentre();
+    }
+
+    _setMain(html) {
+        this._ensureShell();
+        const main = this.querySelector('.fm-file-view-main-body');
+        if (main) main.innerHTML = html;
+        this._renderTabs();
+        const base = String(this._name || '').split('/').pop();
+        if (base) this.setTitle(base);
+    }
+
+    _load() {
+        if (!this._editorReady()) this._showLoading();
+        const doc = this._docs[this._active];
+        const name = this._name;
+        const inFolder = this._inFolder;
+        const form = new FormData();
+        form.append('action', 'file-read');
+        form.append('in', inFolder);
+        form.append('name', name);
+        return requireAuthFetch(this._ajaxUrl, fmPostInit(form))
+            .then((r) => r.json())
+            .then((data) => {
+                if (!doc || this._docs[this._active] !== doc) return;
+                if (data.status !== 'success') {
+                    doc.meta = null;
+                    this._meta = null;
+                    this._clearBusy();
+                    this._setMain('<p class="ta-c fm-error-text">' + FmPopup.escapeHtml(data.msg || 'Could not open the file') + '</p>');
+                    this._showBtns([]);
+                    this._syncPaneToActive();
+                    return;
+                }
+                doc.meta = data;
+                this._meta = data;
+                if (this._startEditing && data.editable) this._startEdit();
+                else this._renderView();
+            })
+            .catch(() => {
+                if (!doc || this._docs[this._active] !== doc) return;
+                this._clearBusy();
+                this._setMain('<p class="ta-c fm-error-text">Could not open the file</p>');
+                this._showBtns([]);
+                this._syncPaneToActive();
+            });
+    }
+
+    /** Move the filled primary button (and its Ctrl/Cmd+Enter hint) between Edit and Save. */
+    _setPrimary(label) {
+        ['Edit', 'Save'].forEach((name) => {
+            const btn = this._btn(name);
+            if (!btn) return;
+            const on = name === label;
+            btn.classList.toggle('fm-popup-primary-btn', on);
+            btn.classList.toggle('fm-popup-grey-btn', !on);
+            const kbd = btn.querySelector('.fm-popup-btn-kbd');
+            if (!on && kbd) kbd.remove();
+        });
+        const to = label ? this._btn(label) : null;
+        if (to && !to.querySelector('.fm-popup-btn-kbd')) {
+            const kbd = document.createElement('span');
+            kbd.className = 'fm-popup-btn-kbd';
+            kbd.setAttribute('aria-hidden', 'true');
+            kbd.textContent = FmPopup.primaryShortcutLabel();
+            to.appendChild(kbd);
+        }
+    }
+
+    _metaLine() {
+        const d = this._meta || {};
+        if (d.binary) return 'This file is not text, so it cannot be opened here.';
+        const enc = d.encoding ? (d.encoding + (d.bom ? ' with BOM' : '')) : '';
+        if (d.tail) return 'This file is larger than 2 MB' + (enc ? ' (' + enc + ')' : '') + '. Showing the last 200 lines.';
+        if (d.reason === 'trash') return enc + '. Files in Trash cannot be edited.';
+        if (d.reason === 'readonly') return enc + '. This file cannot be changed.';
+        return enc;
+    }
+
+    _eolLabel() {
+        const eol = (this._meta && this._meta.eol) || '';
+        if (eol === 'crlf') return 'CRLF';
+        if (eol === 'lf') return 'LF';
+        if (eol === 'cr') return 'CR';
+        if (eol === 'mixed') return 'mixed line endings';
+        if (eol === 'none') return 'no line endings';
+        return '';
+    }
+
+    _editor() {
+        return this.querySelector('textarea.fm-file-view-edit, pre.fm-file-view-text');
+    }
+
+    _text() {
+        const editor = this._editor();
+        if (!editor) return '';
+        return editor.tagName === 'TEXTAREA' ? editor.value : (editor.textContent || '');
+    }
+
+    _renderView() {
+        this._render(false);
+    }
+
+    _startEdit() {
+        if (!this._meta || !this._meta.editable) return;
+        const doc = this._docs[this._active];
+        if (doc) doc.startEditing = false;
+        this._startEditing = false;
+        this._render(true);
+    }
+
+    /**
+     * @param {boolean} editing
+     */
+    _sameShape(editing) {
+        const area = this._editor();
+        if (!area || !this.querySelector('.fm-file-view-body')) return false;
+        return editing ? area.tagName === 'TEXTAREA' : area.classList.contains('fm-file-view-text');
+    }
+
+    /** Write the open file into the editor that is already on screen. */
+    _paintSameShape(d, editing) {
+        const meta = this.querySelector('.fm-file-view-meta');
+        if (meta) meta.textContent = this._metaLine();
+        const find = this.querySelector('.fm-file-view-find');
+        if (find) find.hidden = !this._findOpen;
+        const editor = this._editor();
+        this._assignEditorText(editor, d);
+        const qEl = this.querySelector('.fm-file-view-find-q');
+        if (qEl) qEl.value = this._findQuery;
+        const rEl = this.querySelector('.fm-file-view-find-r');
+        if (rEl) rEl.value = this._replaceQuery;
+        this._applyWrap();
+        this._syncGutterNumbers(this._text());
+        if (editor) editor.scrollTop = 0;
+        const gutter = this.querySelector('.fm-file-view-gutter');
+        if (gutter) gutter.scrollTop = 0;
+        this._updateStatus();
+        if (this._findOpen) this._refreshFind(false);
+        this._showBtns(editing ? ['Save as copy', 'Save'] : (d.editable ? ['Edit'] : []));
+        this._setPrimary(editing ? 'Save' : (d.editable ? 'Edit' : null));
+        this._renderTabs();
+        const base = String(this._name || '').split('/').pop();
+        if (base) this.setTitle(base);
+        this._syncPaneToActive();
+        if (editing && editor && this.isVisible) editor.focus();
+    }
+
+    _assignEditorText(editor, d) {
+        const text = (d && d.text) || '';
+        if (!editor) return;
+        if (editor.tagName === 'TEXTAREA') {
+            editor.value = text;
+            const doc = this._docs[this._active];
+            if (doc && !doc.baselineReady) {
+                this._baseline = editor.value;
+                doc.baseline = this._baseline;
+                doc.baselineReady = true;
+            } else if (doc) {
+                this._baseline = doc.baseline;
+            }
+            if (doc) {
+                doc.text = editor.value;
+                if (doc.meta) doc.meta.text = editor.value;
+            }
+        } else {
+            editor.textContent = text;
+        }
+    }
+
+    _render(editing) {
+        this._clearBusy();
+        const d = this._meta || {};
+        if (d.binary) {
+            this._editing = false;
+            const doc = this._docs[this._active];
+            if (doc) doc.editing = false;
+            this._setMain('<p class="fm-file-view-meta">' + FmPopup.escapeHtml(this._metaLine()) + '</p>');
+            this._showBtns([]);
+            this._syncPaneToActive();
+            return;
+        }
+        this._editing = !!editing;
+        const docNow = this._docs[this._active];
+        if (docNow) docNow.editing = !!editing;
+        if (this._sameShape(!!editing)) {
+            this._paintSameShape(d, !!editing);
+            return;
+        }
+        const replaceHidden = editing ? '' : ' hidden';
+        const findHidden = this._findOpen ? '' : ' hidden';
+        const body =
+            '<p class="fm-file-view-meta">' + FmPopup.escapeHtml(this._metaLine()) + '</p>' +
+            '<div class="fm-file-view-find"' + findHidden + '>' +
+                '<input type="text" class="fm-file-view-find-q" placeholder="Find" spellcheck="false" autocomplete="off">' +
+                '<button type="button" class="fm-file-view-tool" data-find="prev">Previous</button>' +
+                '<button type="button" class="fm-file-view-tool" data-find="next">Next</button>' +
+                '<span class="fm-file-view-find-count"></span>' +
+                '<input type="text" class="fm-file-view-find-r" placeholder="Replace" spellcheck="false" autocomplete="off"' + replaceHidden + '>' +
+                '<button type="button" class="fm-file-view-tool" data-find="replace"' + replaceHidden + '>Replace</button>' +
+                '<button type="button" class="fm-file-view-tool" data-find="all"' + replaceHidden + '>Replace all</button>' +
+            '</div>' +
+            '<div class="fm-file-view-body">' +
+                '<pre class="fm-file-view-gutter" aria-hidden="true"></pre>' +
+                (editing
+                    ? '<textarea class="fm-file-view-edit" wrap="off" spellcheck="false"></textarea>'
+                    : '<pre class="fm-file-view-text"></pre>') +
+            '</div>' +
+            '<p class="fm-file-view-status"><span data-status></span><span class="fm-file-view-status-actions">' +
+                '<button type="button" class="fm-file-view-tool" data-tool="find">Find</button>' +
+                '<button type="button" class="fm-file-view-tool" data-tool="wrap" aria-pressed="false">Wrap</button>' +
+            '</span></p>' +
+            '<p class="fm-error fm-field-error" data-err>&nbsp;</p>';
+        this._setMain(body);
+        const editor = this._editor();
+        this._assignEditorText(editor, d);
+        const qEl = this.querySelector('.fm-file-view-find-q');
+        if (qEl) qEl.value = this._findQuery;
+        const rEl = this.querySelector('.fm-file-view-find-r');
+        if (rEl) rEl.value = this._replaceQuery;
+        this._applyWrap();
+        this._syncGutterNumbers(this._text());
+        this._updateStatus();
+        if (this._findOpen) this._refreshFind(false);
+        this._showBtns(editing ? ['Save as copy', 'Save'] : (d.editable ? ['Edit'] : []));
+        this._setPrimary(editing ? 'Save' : (d.editable ? 'Edit' : null));
+        this._syncPaneToActive();
+        if (editing && editor && this.isVisible) editor.focus();
+    }
+
+    _applyWrap() {
+        if (this.el) this.el.classList.toggle('fm-file-view-wrap', !!this._wrap);
+        const area = this.querySelector('textarea.fm-file-view-edit');
+        if (area) area.wrap = this._wrap ? 'soft' : 'off';
+        const btn = this.querySelector('[data-tool="wrap"]');
+        if (btn) btn.setAttribute('aria-pressed', this._wrap ? 'true' : 'false');
+    }
+
+    /** Line numbers for a normal file. A huge line count skips the gutter so the page stays usable. */
+    _syncGutterNumbers(text) {
+        const gutter = this.querySelector('.fm-file-view-gutter');
+        if (!gutter) return;
+        const n = String(text || '').split('\n').length;
+        if (n === this._lineCount && gutter.textContent) return;
+        this._lineCount = n;
+        if (n > 50000) {
+            gutter.textContent = '';
+            gutter.hidden = true;
+            return;
+        }
+        gutter.hidden = false;
+        const lines = new Array(n);
+        for (let i = 0; i < n; i++) lines[i] = String(i + 1);
+        gutter.textContent = lines.join('\n');
+    }
+
+    _syncGutter() {
+        const gutter = this.querySelector('.fm-file-view-gutter');
+        const editor = this._editor();
+        if (gutter && editor) gutter.scrollTop = editor.scrollTop;
+    }
+
+    _caretIndex() {
+        const editor = this._editor();
+        if (!editor) return 0;
+        if (editor.tagName === 'TEXTAREA') return editor.selectionStart || 0;
+        const sel = window.getSelection();
+        if (!sel || !sel.rangeCount || !editor.contains(sel.anchorNode)) return 0;
+        const range = sel.getRangeAt(0);
+        const pre = document.createRange();
+        pre.selectNodeContents(editor);
+        pre.setEnd(range.startContainer, range.startOffset);
+        return pre.toString().length;
+    }
+
+    _updateStatus() {
+        const el = this.querySelector('[data-status]');
+        if (!el) return;
+        const text = this._text();
+        const index = this._caretIndex();
+        const before = text.slice(0, index);
+        const line = before.split('\n').length;
+        const col = index - (before.lastIndexOf('\n') + 1) + 1;
+        const enc = this._meta && this._meta.encoding ? (this._meta.encoding + (this._meta.bom ? ' with BOM' : '')) : '';
+        const eol = this._eolLabel();
+        const n = text.length;
+        const chars = n === 1 ? '1 character' : n.toLocaleString() + ' characters';
+        const parts = ['Ln ' + line + ', Col ' + col];
+        if (enc) parts.push(enc);
+        if (eol) parts.push(eol);
+        parts.push(chars);
+        el.textContent = parts.join(' \u00b7 ');
+    }
+
+    _onEditorClick(e) {
+        if (!this.el || !e.target || !e.target.closest) return;
+        const close = e.target.closest('[data-tab-close]');
+        if (close && this.el.contains(close)) {
+            e.preventDefault();
+            e.stopPropagation();
+            this._closeTab(Number(close.getAttribute('data-tab-close')));
+            return;
+        }
+        const tab = e.target.closest('[data-tab]');
+        if (tab && this.el.contains(tab)) {
+            this._selectTab(Number(tab.getAttribute('data-tab')));
+            return;
+        }
+        const t = e.target.closest('[data-find], [data-tool]');
+        if (!t || !this.el.contains(t)) return;
+        const tool = t.getAttribute('data-tool');
+        const find = t.getAttribute('data-find');
+        if (tool === 'find') this._openFind();
+        if (tool === 'wrap') {
+            this._wrap = !this._wrap;
+            const doc = this._docs[this._active];
+            if (doc) doc.wrap = this._wrap;
+            this._applyWrap();
+        }
+        if (find === 'next') this._stepFind(1);
+        if (find === 'prev') this._stepFind(-1);
+        if (find === 'replace') this._replaceOne();
+        if (find === 'all') this._replaceAll();
+    }
+
+    _onEditorInput(e) {
+        const t = e.target;
+        if (!t || !t.classList) return;
+        if (t.classList.contains('fm-file-view-find-q')) {
+            this._findQuery = t.value;
+            this._findIndex = 0;
+            this._refreshFind(true);
+            return;
+        }
+        if (t.classList.contains('fm-file-view-find-r')) {
+            this._replaceQuery = t.value;
+            return;
+        }
+        if (t.classList.contains('fm-file-view-edit')) {
+            this._syncGutterNumbers(t.value);
+            this._updateStatus();
+            if (this._findOpen) this._refreshFind(false);
+            const doc = this._docs[this._active];
+            if (doc) doc.text = t.value;
+            this._renderTabs();
+        }
+    }
+
+    _onEditorKeydown(e) {
+        const t = e.target;
+        if (!t || !t.classList) return;
+        if (t.classList.contains('fm-file-view-edit') && e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+            e.preventDefault();
+            this._indent(!!e.shiftKey);
+            return;
+        }
+        if (t.classList.contains('fm-file-view-find-q') && e.key === 'Enter') {
+            e.preventDefault();
+            this._stepFind(e.shiftKey ? -1 : 1);
+        }
+    }
+
+    _onEditorCaret(e) {
+        const t = e.target;
+        if (!t || !t.classList) return;
+        if (t.classList.contains('fm-file-view-edit') || t.classList.contains('fm-file-view-text')) this._updateStatus();
+    }
+
+    _onEditorScroll(e) {
+        const t = e.target;
+        if (!t || !t.classList) return;
+        if (t.classList.contains('fm-file-view-edit') || t.classList.contains('fm-file-view-text')) this._syncGutter();
+    }
+
+    _openFind() {
+        if (!this._meta || this._meta.binary) return;
+        const bar = this.querySelector('.fm-file-view-find');
+        if (!bar) return;
+        this._findOpen = true;
+        bar.hidden = false;
+        const q = this.querySelector('.fm-file-view-find-q');
+        if (q) {
+            q.focus();
+            q.select();
+        }
+        this._refreshFind(true);
+    }
+
+    _closeFind() {
+        this._findOpen = false;
+        const bar = this.querySelector('.fm-file-view-find');
+        if (bar) bar.hidden = true;
+        const editor = this._editor();
+        if (editor && editor.tagName === 'TEXTAREA') editor.focus();
+    }
+
+    _collectMatches(text, q) {
+        const out = [];
+        if (!q) return out;
+        let i = 0;
+        while (out.length < 100000) {
+            const at = text.indexOf(q, i);
+            if (at < 0) break;
+            out.push({ start: at, end: at + q.length });
+            i = at + q.length;
+        }
+        return out;
+    }
+
+    /**
+     * @param {boolean} select - Move the selection to the current match
+     */
+    _refreshFind(select) {
+        const q = this._findQuery || '';
+        this._matches = q ? this._collectMatches(this._text(), q) : [];
+        if (this._findIndex >= this._matches.length) this._findIndex = 0;
+        const count = this.querySelector('.fm-file-view-find-count');
+        if (count) {
+            if (!q) count.textContent = '';
+            else if (!this._matches.length) count.textContent = 'No matches';
+            else count.textContent = (this._findIndex + 1) + ' of ' + this._matches.length;
+        }
+        if (select && this._matches.length) this._selectMatch();
+    }
+
+    _stepFind(dir) {
+        const n = this._matches.length;
+        if (!n) {
+            this._refreshFind(true);
+            return;
+        }
+        this._findIndex = (this._findIndex + dir + n) % n;
+        const count = this.querySelector('.fm-file-view-find-count');
+        if (count) count.textContent = (this._findIndex + 1) + ' of ' + n;
+        this._selectMatch();
+    }
+
+    _selectMatch() {
+        const m = this._matches[this._findIndex];
+        const editor = this._editor();
+        if (!m || !editor) return;
+        if (editor.tagName === 'TEXTAREA') {
+            editor.focus();
+            editor.setSelectionRange(m.start, m.end);
+            const line = editor.value.slice(0, m.start).split('\n').length;
+            const lh = parseFloat(getComputedStyle(editor).lineHeight) || 18;
+            const target = (line - 1) * lh;
+            const view = editor.clientHeight;
+            if (target < editor.scrollTop || target > editor.scrollTop + view - lh * 2) {
+                editor.scrollTop = Math.max(0, target - view / 3);
+            }
+        } else {
+            const node = editor.firstChild;
+            if (node && node.nodeType === 3) {
+                const range = document.createRange();
+                const len = node.textContent.length;
+                range.setStart(node, Math.min(m.start, len));
+                range.setEnd(node, Math.min(m.end, len));
+                const sel = window.getSelection();
+                sel.removeAllRanges();
+                sel.addRange(range);
+                const rect = range.getBoundingClientRect();
+                const box = editor.getBoundingClientRect();
+                if (rect.top < box.top || rect.bottom > box.bottom) {
+                    editor.scrollTop += rect.top - box.top - 40;
+                }
+            }
+        }
+        this._syncGutter();
+        this._updateStatus();
+    }
+
+    _indent(outdent) {
+        const area = this.querySelector('textarea.fm-file-view-edit');
+        if (!area) return;
+        const text = area.value;
+        let start = area.selectionStart;
+        let end = area.selectionEnd;
+        const lineStart = text.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+        const endForLine = start === end ? end : end - 1;
+        const nl = text.indexOf('\n', endForLine);
+        const blockEnd = nl === -1 ? text.length : nl;
+        const spansLines = text.slice(start, end).indexOf('\n') !== -1;
+        if (!spansLines && !outdent) {
+            const pad = '    ';
+            area.value = text.slice(0, start) + pad + text.slice(end);
+            area.selectionStart = area.selectionEnd = start + pad.length;
+        } else {
+            const selected = text.slice(lineStart, blockEnd);
+            const next = selected.split('\n').map((line) => {
+                if (!outdent) return '    ' + line;
+                if (line.charAt(0) === '\t') return line.slice(1);
+                let i = 0;
+                while (i < 4 && line.charAt(i) === ' ') i++;
+                return line.slice(i);
+            }).join('\n');
+            area.value = text.slice(0, lineStart) + next + text.slice(blockEnd);
+            const delta = next.length - selected.length;
+            if (spansLines) {
+                area.selectionStart = lineStart;
+                area.selectionEnd = lineStart + next.length;
+            } else {
+                const pos = Math.max(lineStart, start + delta);
+                area.selectionStart = area.selectionEnd = pos;
+            }
+        }
+        this._syncGutterNumbers(area.value);
+        this._updateStatus();
+        if (this._findOpen) this._refreshFind(false);
+        this._noteEditorText(area.value);
+    }
+
+    _noteEditorText(text) {
+        const doc = this._docs[this._active];
+        if (doc) doc.text = text;
+        this._renderTabs();
+    }
+
+    _replaceOne() {
+        const area = this.querySelector('textarea.fm-file-view-edit');
+        if (!area) return;
+        this._refreshFind(false);
+        if (!this._matches.length) return;
+        const m = this._matches[this._findIndex];
+        const repl = this._replaceQuery || '';
+        area.value = area.value.slice(0, m.start) + repl + area.value.slice(m.end);
+        this._syncGutterNumbers(area.value);
+        this._refreshFind(false);
+        this._noteEditorText(area.value);
+        if (this._matches.length) {
+            if (this._findIndex >= this._matches.length) this._findIndex = 0;
+            this._selectMatch();
+            const count = this.querySelector('.fm-file-view-find-count');
+            if (count) count.textContent = (this._findIndex + 1) + ' of ' + this._matches.length;
+        }
+        this._updateStatus();
+    }
+
+    _replaceAll() {
+        const area = this.querySelector('textarea.fm-file-view-edit');
+        const q = this._findQuery || '';
+        if (!area || !q) return;
+        area.value = area.value.split(q).join(this._replaceQuery || '');
+        this._findIndex = 0;
+        this._syncGutterNumbers(area.value);
+        this._refreshFind(false);
+        this._updateStatus();
+        this._noteEditorText(area.value);
+    }
+
+    /** @override Ctrl/Cmd+S saves, Ctrl/Cmd+Shift+S saves a copy, Ctrl/Cmd+F opens find. Escape closes find, then leaves full screen, before it closes the popup. */
+    _handleKeydown(e) {
+        if (!this._isTopVisiblePopup()) return;
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 's' || e.key === 'S')) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (this._editing && this._meta && this._meta.editable) {
+                const copy = !!e.shiftKey;
+                const btn = this._btn(copy ? 'Save as copy' : 'Save');
+                if (btn && !btn.disabled) this._save(copy ? 'copy' : 'replace');
+            }
+            return;
+        }
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === 'f' || e.key === 'F')) {
+            if (this._meta && !this._meta.binary) {
+                e.preventDefault();
+                e.stopPropagation();
+                this._openFind();
+            }
+            return;
+        }
+        if (e.key === 'Escape' && this._findOpen) {
+            e.preventDefault();
+            e.stopPropagation();
+            this._closeFind();
+            return;
+        }
+        if (e.key === 'Escape' && this.el && this.el.classList.contains('fm-file-view-fullscreen')) {
+            e.preventDefault();
+            e.stopPropagation();
+            this._toggleFullscreen();
+            return;
+        }
+        FmPopup.prototype._handleKeydown.call(this, e);
+    }
+
+    _docDirty(doc) {
+        if (!doc || !doc.editing || !doc.baselineReady) return false;
+        const text = doc.text != null ? doc.text : ((doc.meta && doc.meta.text) || '');
+        return text !== doc.baseline;
+    }
+
+    _dirtyDocs() {
+        this._capture();
+        return this._docs.filter((doc) => this._docDirty(doc));
+    }
+
+    _askDiscard(message, onDiscard) {
+        if (this._confirming) return;
+        this._confirming = true;
+        const editor = this;
+        const confirm = new FmPopup({
+            title: 'Close without saving?',
+            maxWidth: '460px',
+            content: '<p class="mt-0 mb-0">' + FmPopup.escapeHtml(message) + '</p>',
+            buttons: [
+                { label: 'Keep editing', close: true },
+                {
+                    label: 'Close',
+                    primary: true,
+                    close: false,
+                    onClick: () => {
+                        confirm.hideAndDestroy();
+                        onDiscard();
+                    },
+                },
+            ],
+            onAfterHide: () => { editor._confirming = false; },
+        });
+        confirm.show();
+    }
+
+    /**
+     * Close, Escape, and the backdrop hide the window and keep every tab.
+     * The window is destroyed only when the last tab is closed.
+     * @override
+     */
+    hideAndDestroy(onHideFinish = null, onDestroyFinish = null) {
+        if (!this._closing) {
+            this._capture();
+            this._parked = true;
+            FmPopup.prototype.hide.call(this);
+            return;
+        }
+        if (FmFileViewPopup._current === this) FmFileViewPopup._current = null;
+        FmPopup.prototype.hideAndDestroy.call(this, onHideFinish, onDestroyFinish);
+    }
+
+    _renderTabs() {
+        const bar = this.querySelector('.fm-file-view-tabs');
+        if (!bar) return;
+        const prev = bar.scrollLeft;
+        bar.innerHTML = this._docs.map((doc, i) => {
+            const label = String(doc.name || '').split('/').pop() || 'File';
+            const dirty = this._docDirty(doc);
+            return '<button type="button" class="fm-file-view-tab' + (i === this._active ? ' is-active' : '') + '" data-tab="' + i + '" title="' + FmPopup.escapeAttr(label) + '">' +
+                '<span class="fm-file-view-tab-name">' + FmPopup.escapeHtml(label) + '</span>' +
+                (dirty ? '<span class="fm-file-view-tab-dirty" title="Unsaved changes"></span>' : '') +
+                '<span class="fm-file-view-tab-x" data-tab-close="' + i + '" title="Close">\u00d7</span>' +
+            '</button>';
+        }).join('');
+        bar.scrollLeft = prev;
+        const active = bar.querySelector('.fm-file-view-tab.is-active');
+        if (!active) return;
+        const start = active.offsetLeft;
+        const end = start + active.offsetWidth;
+        if (start < bar.scrollLeft) bar.scrollLeft = start;
+        else if (end > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = end - bar.clientWidth;
+    }
+
+    _closeTab(i) {
+        const doc = this._docs[i];
+        if (!doc) return;
+        this._capture();
+        if (this._docDirty(doc)) {
+            const base = String(doc.name || '').split('/').pop() || 'This file';
+            this._askDiscard(base + ' has changes that are not saved.', () => this._removeTab(i));
+            return;
+        }
+        this._removeTab(i);
+    }
+
+    _removeTab(i) {
+        if (!this._docs[i]) return;
+        const wasActive = i === this._active;
+        this._docs.splice(i, 1);
+        if (!this._docs.length) {
+            this._closing = true;
+            this.hideAndDestroy();
+            return;
+        }
+        if (wasActive) {
+            this._active = Math.min(i, this._docs.length - 1);
+            this._apply(this._docs[this._active]);
+            if (this._meta) this._render(!!this._editing);
+            else this._load();
+            return;
+        }
+        if (i < this._active) this._active--;
+        this._renderTabs();
+    }
+
+    /** Same file opened from the list or from search is one tab. */
+    _docKey(inFolder, name) {
+        const rel = this._folderRel(inFolder, name);
+        const base = String(name || '').split('/').pop() || '';
+        return rel ? rel + '/' + base : base;
+    }
+
+    _folderRel(inFolder, name) {
+        const parts = String(name || '').split('/');
+        parts.pop();
+        const sub = parts.filter(Boolean).join('/');
+        const base = String(inFolder || '').replace(/^\/+|\/+$/g, '');
+        if (base && sub) return base + '/' + sub;
+        return base || sub;
+    }
+
+    _absFolder(rel) {
+        const root = String(this._rootDir || '').replace(/\/+$/, '');
+        const r = String(rel || '').replace(/^\/+|\/+$/g, '');
+        return r ? root + '/' + r : root;
+    }
+
+    _openTreeFile(folderAbs, name) {
+        const root = norm(this._rootDir || '');
+        const folder = norm(folderAbs || '');
+        let rel = '';
+        if (folder && root && folder !== root && folder.startsWith(root + '/')) rel = folder.slice(root.length + 1);
+        this._openDoc({ name: name, inFolder: rel, startEditing: false });
+    }
+
+    _markOpenFile() {
+        if (!this._tree) return;
+        const abs = this._absFolder(this._folderRel(this._inFolder, this._name));
+        const file = String(this._name || '').split('/').pop();
+        this._tree.markFile(abs, file);
+        this._scheduleTreeScroll();
+    }
+
+    /** One smooth scroll after the tree settles (tab changes can fire this more than once). */
+    _scheduleTreeScroll() {
+        if (!this._scrollTreeToFile || !this._tree) return;
+        if (this._treeScrollTimer) {
+            clearTimeout(this._treeScrollTimer);
+        }
+        const self = this;
+        this._treeScrollTimer = window.setTimeout(() => {
+            self._treeScrollTimer = null;
+            if (!self._scrollTreeToFile || !self._tree) return;
+            if (self._tree.scrollCurrentFile()) self._scrollTreeToFile = false;
+        }, 80);
+    }
+
+    _syncPaneToActive() {
+        this._ensureTree();
+        if (!this._tree || !this._rootDir) return;
+        const abs = this._absFolder(this._folderRel(this._inFolder, this._name));
+        const file = String(this._name || '').split('/').pop();
+        const scrollKey = abs + '\0' + file;
+        if (scrollKey !== this._treeScrollKey) {
+            this._treeScrollKey = scrollKey;
+            this._scrollTreeToFile = true;
+        }
+        if (!this._treeLoaded) {
+            this._treeLoaded = true;
+            this._tree.load(abs, this._tree.constructor.defaultDepth, () => this._markOpenFile());
+            return;
+        }
+        const open = this._tree.getExpandedPaths();
+        let needRender = false;
+        if (this._tree.data) {
+            FmTree.expandPathChainSet(abs, this._tree.data).forEach((p) => {
+                if (!open.has(p)) needRender = true;
+                open.add(p);
+            });
+        }
+        if (needRender) this._tree.render(abs, open);
+        else this._tree.openFolder(abs);
+        this._tree.markFile(abs, file);
+        this._scheduleTreeScroll();
+    }
+
+    _save(mode) {
+        const area = this.querySelector('textarea.fm-file-view-edit');
+        const err = this.querySelector('[data-err]');
+        if (!area || !this._meta) return;
+        if (err) fmFieldError(err, '');
+        const form = new FormData();
+        form.append('action', 'file-write');
+        form.append('in', this._inFolder);
+        form.append('name', this._name);
+        form.append('text', area.value);
+        form.append('encoding', this._meta.encoding || 'UTF-8');
+        form.append('bom', this._meta.bom ? '1' : '0');
+        form.append('eol', this._meta.eol || 'keep');
+        form.append('mode', mode);
+        const buttons = this.el ? Array.from(this.el.querySelectorAll('[data-fm-popup-btn]')) : [];
+        buttons.forEach((b) => { b.disabled = true; });
+        const restore = () => {
+            this._showBtns(['Save as copy', 'Save']);
+            this._setPrimary('Save');
+            const close = this._btn('Close');
+            if (close) close.disabled = false;
+        };
+        requireAuthFetch(this._ajaxUrl, fmPostInit(form))
+            .then((r) => r.json())
+            .then((data) => {
+                if (data.status !== 'success') {
+                    restore();
+                    if (err) fmFieldError(err, data.msg || 'Could not save');
+                    return;
+                }
+                const saved = mode === 'copy' && data.new_name ? data.new_name : this._name;
+                const doc = this._docs[this._active];
+                this._baseline = area.value;
+                if (doc) {
+                    doc.baseline = area.value;
+                    doc.baselineReady = true;
+                    doc.text = area.value;
+                    doc.editing = true;
+                    if (doc.meta) doc.meta.text = area.value;
+                }
+                restore();
+                this._renderTabs();
+                if (this._tree) {
+                    const abs = this._absFolder(this._folderRel(this._inFolder, this._name));
+                    this._tree.invalidate(abs);
+                    this._tree.openFolder(abs);
+                }
+                if (this._onSaved) this._onSaved(saved);
+            })
+            .catch(() => {
+                restore();
+                if (err) fmFieldError(err, 'Could not save');
+            });
+    }
+}
+
+/**
  * FmGetInfoPopup – specialised popup for the "Get info" action.
  *
  * Two-phase render:
@@ -18030,6 +19758,12 @@ class FmGetInfoPopup extends FmPopup {
             rows.push(['Link to', FmPopup.escapeHtml(target), '']);
         }
         rows.push(['Size', FmPopup.escapeHtml(sizeLabel), '']);
+        if (!isFolder && data.md5) {
+            rows.push(['MD5', FmPopup.escapeHtml(data.md5), ' class="fm-info-hash"']);
+        }
+        if (!isFolder && data.sha256) {
+            rows.push(['SHA-256', FmPopup.escapeHtml(data.sha256), ' class="fm-info-hash"']);
+        }
 
         if (isFolder && !data.link_outside) {
             const known = typeof data.files_count === 'number';
@@ -18206,6 +19940,15 @@ class FmGetInfoMultiPopup extends FmPopup {
             ['Modified', esc(modified), ''],
             ['Permissions', esc(permissions), ''],
         ];
+        const cmp = d.contents_compare;
+        if (cmp && typeof cmp.match === 'boolean') {
+            const label = cmp.match ? 'Same contents' : 'Different contents';
+            let extra = '';
+            if (!cmp.match && cmp.size_a !== cmp.size_b) {
+                extra = ' (sizes differ)';
+            }
+            rows.splice(3, 0, ['Compare', esc(label + extra), '']);
+        }
         if (d.missing) rows.push(['Not found', esc(plural(d.missing, 'item', 'items') + ' (moved, deleted or outside the root)'), '']);
         return '<table class="fm-info-table">' + rows.map(([label, value, attr]) =>
             `<tr><th>${esc(label)}</th><td${attr}>${value}</td></tr>`).join('') + '</table>';
@@ -22580,6 +24323,7 @@ if (typeof window !== 'undefined') {
     window.FmCreateNewFolderPopup       = FmCreateNewFolderPopup;
     window.FmCreateFilePopup   = FmCreateFilePopup;
     window.FmRenamePopup       = FmRenamePopup;
+    window.FmFileViewPopup     = FmFileViewPopup;
     window.FmDeletePopup       = FmDeletePopup;
     window.FmCompressPopup          = FmCompressPopup;
     window.FmDownloadArchivePopup   = FmDownloadArchivePopup;
@@ -23359,9 +25103,245 @@ class FmSidebarTree extends FmTree {
     }
 }
 
+/**
+ * Folder tree for the editor window. Same folders as the main sidebar, plus the files in each open folder.
+ */
+class FmEditorTree extends FmSidebarTree {
+    /**
+     * @param {Object} options
+     * @param {(folder: string, name: string) => void} [options.onFileClick]
+     */
+    constructor(options = {}) {
+        super(options);
+        this._onFileClick = options.onFileClick || null;
+        this._onFilesPainted = null;
+        this._files = new Map();
+        this._fileSeq = new Map();
+    }
+
+    /** Drop a cached file list so the next open reads the folder again. */
+    invalidate(path) {
+        this._files.delete(norm(path));
+    }
+
+    /** @override Every folder can open, so its files have a place to go. */
+    _renderNode(node, currentPath, depth, expandedPaths) {
+        depth = depth || 0;
+        const cp = norm(currentPath || '');
+        const np = norm(node.path);
+        const isCurrent = !!(cp && np === cp);
+        const hasKids = !!(node.children && node.children.length > 0);
+        const lazyTruncated = !!(node.is_truncated && !hasKids);
+        const showToggle = true;
+        const strictSet = expandedPaths instanceof Set;
+        const isAncestor = !strictSet && !!(cp && (np === cp || (cp + '/').startsWith(np + '/')));
+        const wasExpanded = strictSet
+            ? expandedPaths.has(np)
+            : !!(expandedPaths && expandedPaths.has(np));
+        const isOpen = strictSet
+            ? wasExpanded
+            : (this._autoExpandAncestors ? (isCurrent || wasExpanded || isAncestor) : wasExpanded);
+
+        let html = '<div class="fm-tree-item" data-path="' + escapeHtml(node.path) + '" data-depth="' + depth + '"' +
+            (lazyTruncated ? ' data-lazy-branch="1"' : '') + '>';
+        html += '<span class="fm-tree-toggle">';
+        html += isOpen ? '<i class="bi bi-chevron-down"></i>' : '<i class="bi bi-chevron-right"></i>';
+        html += '</span>';
+        html += '<a href="#" class="fm-tree-link' + (isCurrent ? ' fm-tree-current' : '') + '" data-path="' + escapeHtml(node.path) + '">';
+        if (node.name === 'ROOT') {
+            html += '<i class="bi bi-house-fill"></i> - /';
+        } else {
+            html += '<i class="bi ' + (node.link ? 'bi-folder-symlink-fill' : 'bi-folder-fill') + '"></i> ' + escapeHtml(node.name);
+        }
+        html += '</a></div>';
+        html += '<div class="fm-tree-children' + (isOpen ? '' : ' fm-tree-closed') + '">';
+        if (hasKids) {
+            const self = this;
+            node.children.forEach(function (child) {
+                html += self._renderNode(child, currentPath, depth + 1, expandedPaths);
+            });
+        }
+        html += '</div>';
+        return html;
+    }
+
+    /** @override */
+    render(currentPath, expandedPaths) {
+        super.render(currentPath, expandedPaths);
+        this._fillOpenFolders();
+    }
+
+    /** @override */
+    _bindEvents() {
+        super._bindEvents();
+        const self = this;
+        if (!this._el) return;
+        this._el.querySelectorAll('.fm-tree-item:not(.fm-tree-file-row) > .fm-tree-toggle').forEach(function (toggle) {
+            toggle.addEventListener('click', function () {
+                const item = toggle.closest('.fm-tree-item');
+                const children = item && item.nextElementSibling;
+                if (!item || !children || !children.classList.contains('fm-tree-children')) return;
+                if (children.classList.contains('fm-tree-closed')) return;
+                if (item.getAttribute('data-lazy-branch') === '1' && !children.querySelector('.fm-tree-item:not(.fm-tree-file-row)')) return;
+                self._ensureFiles(item.getAttribute('data-path'), children);
+            });
+        });
+    }
+
+    /**
+     * Open one folder in place and list its files. Does not change which file is being edited.
+     * @param {string} path
+     */
+    openFolder(path) {
+        if (!this._el || !path) return;
+        this._currentPath = path;
+        this.highlight(path);
+        const want = norm(path);
+        let item = null;
+        this._el.querySelectorAll('.fm-tree-item:not(.fm-tree-file-row)').forEach(function (el) {
+            if (!item && norm(el.getAttribute('data-path')) === want) item = el;
+        });
+        if (!item) return;
+        const children = item.nextElementSibling;
+        const toggle = item.querySelector('.fm-tree-toggle');
+        if (!children || !children.classList.contains('fm-tree-children')) return;
+        if (item.getAttribute('data-lazy-branch') === '1' && !children.querySelector('.fm-tree-item')) {
+            this._fetchLazyBranch(path, item, children, toggle);
+            return;
+        }
+        children.classList.remove('fm-tree-closed');
+        const icon = toggle && toggle.querySelector('i.bi');
+        if (icon) {
+            icon.classList.remove('bi-chevron-right');
+            icon.classList.add('bi-chevron-down');
+        }
+        this._ensureFiles(path, children);
+    }
+
+    /**
+     * Mark the file that is open in the editor.
+     * @param {string} folderAbs
+     * @param {string} fileName
+     */
+    markFile(folderAbs, fileName) {
+        if (!this._el) return;
+        const folder = norm(folderAbs || '');
+        this._el.querySelectorAll('.fm-tree-file').forEach(function (a) {
+            const on = !!fileName && norm(a.getAttribute('data-folder')) === folder && a.getAttribute('data-file') === fileName;
+            a.classList.toggle('fm-tree-current', on);
+        });
+    }
+
+    /** Scroll the marked file into view; centre it in the side list when there is room above and below. */
+    scrollCurrentFile() {
+        if (!this._el) return false;
+        const link = this._el.querySelector('.fm-tree-file.fm-tree-current');
+        if (!link) return false;
+        const row = link.closest('.fm-tree-file-row') || link;
+        const pane = this._el.closest('.fm-file-view-side') || this._el;
+        const scrollToRow = (behavior) => {
+            const paneRect = pane.getBoundingClientRect();
+            const rect = row.getBoundingClientRect();
+            const rowTop = rect.top - paneRect.top + pane.scrollTop;
+            const rowH = rect.height;
+            const horiz = pane.scrollWidth > pane.clientWidth + 1;
+            const viewH = pane.clientHeight - (horiz ? 16 : 0);
+            const rowMid = rowTop + rowH / 2;
+            let next = rowMid - viewH / 2;
+            if (next < 0) next = 0;
+            const max = Math.max(0, pane.scrollHeight - pane.clientHeight);
+            if (next > max) next = max;
+            if (Math.abs(pane.scrollTop - next) < 2) {
+                return false;
+            }
+            pane.scrollTo({ top: next, behavior });
+            return true;
+        };
+        let smooth = true;
+        try {
+            smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        } catch (e) { /* ignore */ }
+        scrollToRow(smooth ? 'smooth' : 'auto');
+        return true;
+    }
+
+    _fillOpenFolders() {
+        if (!this._el) return;
+        const self = this;
+        this._el.querySelectorAll('.fm-tree-children').forEach(function (children) {
+            if (children.classList.contains('fm-tree-closed')) return;
+            const item = children.previousElementSibling;
+            const path = item && item.getAttribute('data-path');
+            if (path) self._ensureFiles(path, children);
+        });
+    }
+
+    _childrenEl(path) {
+        if (!this._el) return null;
+        const want = norm(path);
+        let found = null;
+        this._el.querySelectorAll('.fm-tree-item:not(.fm-tree-file-row)').forEach(function (item) {
+            if (!found && norm(item.getAttribute('data-path')) === want) {
+                const next = item.nextElementSibling;
+                if (next && next.classList.contains('fm-tree-children')) found = next;
+            }
+        });
+        return found;
+    }
+
+    _fileNames(files) {
+        if (!files || typeof files !== 'object' || Array.isArray(files)) return [];
+        return Object.keys(files).sort(function (a, b) {
+            return a.localeCompare(b, undefined, { sensitivity: 'base' });
+        });
+    }
+
+    _ensureFiles(path, children) {
+        if (!path || !children) return;
+        const key = norm(path);
+        if (this._files.has(key)) {
+            this._paintFiles(path, children, this._files.get(key));
+            return;
+        }
+        const seq = (this._fileSeq.get(key) || 0) + 1;
+        this._fileSeq.set(key, seq);
+        requireAuthFetch(this._ajaxUrl + '?' + new URLSearchParams({ action: 'open', folder: path }))
+            .then(function (r) { return r.json(); })
+            .then((data) => {
+                if (this._fileSeq.get(key) !== seq) return;
+                const names = (!data || data.status === 'invalid' || data.trash_view) ? [] : this._fileNames(data.files);
+                this._files.set(key, names);
+                const live = this._childrenEl(path);
+                if (live && !live.classList.contains('fm-tree-closed')) this._paintFiles(path, live, names);
+            })
+            .catch(function () {});
+    }
+
+    _paintFiles(path, children, names) {
+        children.querySelectorAll('.fm-tree-file-row').forEach(function (el) { el.remove(); });
+        const html = names.map(function (name) {
+            return '<div class="fm-tree-item fm-tree-file-row">' +
+                '<span class="fm-tree-toggle"><span class="fm-tree-spacer"></span></span>' +
+                '<a href="#" class="fm-tree-link fm-tree-file" data-folder="' + escapeHtml(path) + '" data-file="' + escapeHtml(name) + '">' +
+                    '<i class="bi bi-file-earmark"></i> ' + escapeHtml(name) +
+                '</a></div>';
+        }).join('');
+        children.insertAdjacentHTML('beforeend', html);
+        const self = this;
+        children.querySelectorAll('.fm-tree-file').forEach(function (a) {
+            a.addEventListener('click', function (e) {
+                e.preventDefault();
+                if (self._onFileClick) self._onFileClick(a.getAttribute('data-folder'), a.getAttribute('data-file'));
+            });
+        });
+        if (typeof this._onFilesPainted === 'function') this._onFilesPainted();
+    }
+}
+
 if (typeof window !== 'undefined') {
     window.FmTree        = FmTree;
     window.FmSidebarTree = FmSidebarTree;
+    window.FmEditorTree  = FmEditorTree;
 }
 
 
@@ -23887,6 +25867,7 @@ class FmFileManagerTable extends FmTable {
         { id: 'copy-relative-path', icon: 'bi-clipboard2',       title: 'Copy relative path', needSelection: true, priority: 4 },
         { id: 'rename',            icon: 'bi-input-cursor-text',   title: 'Rename',            needSelection: true,  singleOnly: true, separatorBefore: true, priority: 2 },
         { id: 'bulk-rename',       icon: 'bi-input-cursor',        title: 'Bulk rename',       needSelection: true,  priority: 3 },
+        { id: 'view',              icon: 'bi-eye',                 title: 'View',              needSelection: true,  singleOnly: true, priority: 2 },
         { id: 'get-info',          icon: 'bi-info-circle',         title: 'Get info',          needSelection: true,  priority: 2 },
         { id: 'change-permissions', icon: 'bi-shield-lock',        title: 'Change permissions', needSelection: true, priority: 3 },
         { id: 'convert-encoding',  icon: 'bi-translate',           title: 'Convert encoding',  needSelection: false, priority: 3 },
@@ -23949,7 +25930,7 @@ class FmFileManagerTable extends FmTable {
      * @type {Set<string>}
      */
     static SEARCH_VIEW_ACTIONS = new Set([
-        'find', 'refresh', 'close-search', 'open', 'open-location', 'open-in-new-tab', 'download',
+        'find', 'refresh', 'close-search', 'open', 'open-location', 'open-in-new-tab', 'view', 'edit', 'download',
         'copy', 'move', 'delete', 'bulk-rename', 'change-permissions', 'convert-encoding', 'copy-path', 'copy-relative-path',
         'get-info', 'select-none', 'invert-selection',
     ]);
@@ -23974,6 +25955,7 @@ class FmFileManagerTable extends FmTable {
                 ['\u2191 \u2193 Home End PgUp PgDn', 'Move selection (Shift + arrow keys extend selection)'],
                 ['A\u2026Z 0\u20269', 'Jump to the next name that starts with what you type ("re" \u2192 report.pdf; the same letter again: the next one)'],
                 ['Enter', 'Open folder or file'],
+                ['Space', 'View the selected text file'],
                 ['Backspace / Alt + \u2191', 'Go to parent folder'],
             ],
         },
@@ -24199,7 +26181,7 @@ class FmFileManagerTable extends FmTable {
             { key: 'icon', label: '', sortable: false, className: 'fm-table-col-icon' },
             { key: 'name', label: 'Name', sortable: true, className: 'fm-table-col-name' },
             { key: 'size', label: 'Size', sortable: true, className: 'fm-table-col-size fm-table-size',
-              headerSuffix: '<button type="button" class="fm-table-size-all-btn" title="Calculate size for all folders"><i class="bi bi-arrow-clockwise"></i></button>' },
+              headerSuffix: '<button type="button" class="fm-table-size-all-btn" title="Refresh folder and file sizes on this page"><i class="bi bi-arrow-clockwise"></i></button>' },
             { key: 'type', label: 'Type', sortable: true, className: 'fm-table-col-type fm-table-type' },
         ];
         if (config.showEncodingColumn) {
@@ -24695,6 +26677,7 @@ class FmFileManagerTable extends FmTable {
                 { ...byId['refresh'], title: 'Search again', separatorBefore: false },
                 { id: 'close-search', icon: 'bi-x-lg', title: 'Close search results', needSelection: false, priority: 1 },
                 { id: 'open-location', icon: 'bi-folder-symlink', title: 'Open containing folder', needSelection: true, singleOnly: true, separatorBefore: true, priority: 2 },
+                { ...byId['view'] },
                 { ...byId['download'] },
                 { ...byId['copy'], separatorBefore: true },
                 { ...byId['move'] },
@@ -24710,7 +26693,7 @@ class FmFileManagerTable extends FmTable {
         const allowed = new Set([
             "create-new-folder", "create-new-file", "rename", "delete", "copy", "move", "duplicate", "new-folder-from-selection",
             "copy-path", "copy-relative-path",
-            "get-info", "bulk-rename", "change-permissions", "convert-encoding", "compress", "extract", "refresh", "find", "download", "open-in-new-tab", "terminal-here", "upload",
+            "get-info", "view", "bulk-rename", "change-permissions", "convert-encoding", "compress", "extract", "refresh", "find", "download", "open-in-new-tab", "terminal-here", "upload",
         ]);
         return FmFileManagerTable.ACTIONS.filter((a) => allowed.has(a.id)).map(withShortcut);
     }
@@ -24763,6 +26746,12 @@ class FmFileManagerTable extends FmTable {
             const canBulk = selected.length > 0;
             bulkRenBtn.disabled = !canBulk;
             bulkRenBtn.classList.toggle('disabled', !canBulk);
+        }
+        const viewBtn = toolbar.querySelector('[data-action="view"]');
+        if (viewBtn) {
+            const canView = selected.length === 1 && selected[0] && selected[0].type === 'file';
+            viewBtn.disabled = !canView;
+            viewBtn.classList.toggle('disabled', !canView);
         }
         const openTabBtn = toolbar.querySelector('[data-action="open-in-new-tab"]');
         if (openTabBtn) {
@@ -26153,6 +28142,8 @@ class FmFileManagerTable extends FmTable {
             case 'copy-relative-path': return this._handleCopyPath({ selectedRows, relative: true });
             case 'rename':            return this._handleRename(payload || {});
             case 'bulk-rename':       return this._handleBulkRename({ selectedRows });
+            case 'view':              return this._handleView({ selectedRow });
+            case 'edit':              return this._handleView({ selectedRow, edit: true });
             case 'get-info':          return this._handleGetInfo({
                 selectedRow,
                 selectedRows,
@@ -26849,6 +28840,30 @@ class FmFileManagerTable extends FmTable {
     }
 
     /**
+     * Open one file in the view popup. edit opens the text area as soon as the file can be changed.
+     * @param {{ selectedRow?: Object, edit?: boolean }} param0
+     * @returns {void}
+     */
+    _handleView({ selectedRow, edit } = {}) {
+        if (!selectedRow || selectedRow.type !== 'file' || !selectedRow.name) return;
+        const inFolder = this._currentPath === this._rootDir ? '' : this._currentPath.slice(this._rootDir.length + 1);
+        FmFileViewPopup.open({
+            name: selectedRow.name,
+            inFolder,
+            rootDir: this._rootDir,
+            ajaxUrl: this._ajaxUrl,
+            startEditing: !!edit,
+            onSaved: (savedName) => {
+                if (this._parkedSearch) this._parkedSearch.dirty = true;
+                this.load(this._currentPath, () => {
+                    this.highlightRowsByNames([savedName]);
+                    this._callHook('after', 'view', { name: savedName, currentPath: this._currentPath });
+                });
+            },
+        });
+    }
+
+    /**
      * Handle the get info action.
      * @param {Object} param0
      * @param {Object} [param0.selectedRow] - Row to get info for (when not using current folder)
@@ -27422,6 +29437,15 @@ class FmFileManagerTable extends FmTable {
                 return;
             }
 
+            if (e.key === ' ' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+                const row = this._focusedIndex >= 0 ? this.rows[this._focusedIndex] : this.getSelected();
+                if (!this._inTrashView() && this._textOpenRow(row)) {
+                    e.preventDefault();
+                    this.handleAction('view', { selectedRows: [row], selectedRow: row });
+                    return;
+                }
+            }
+
             if (e.key === 'Enter' && !e.altKey) {
                 const row = this._focusedIndex >= 0 ? this.rows[this._focusedIndex] : this.getSelected();
                 if (row) {
@@ -27716,7 +29740,13 @@ class FmFileManagerTable extends FmTable {
                 items.push({ id: 'open', title: 'Open', icon: 'bi-folder2-open', shortcut: sc['open'] });
             }
             items.push(
-                { id: 'open-location', title: 'Open containing folder', icon: 'bi-folder-symlink' },
+                { id: 'open-location', title: 'Open containing folder', icon: 'bi-folder-symlink' }
+            );
+            if (row.type === 'file') {
+                items.push({ id: 'view', title: 'View', icon: 'bi-eye' });
+                items.push({ id: 'edit', title: 'Edit', icon: 'bi-pencil' });
+            }
+            items.push(
                 { id: 'download', title: FM_CONTEXT_MENU_DOWNLOAD_LABEL, icon: 'bi-download', shortcut: sc['download'] }
             );
             if (row.type === 'folder') {
@@ -27746,6 +29776,10 @@ class FmFileManagerTable extends FmTable {
                 rowPart.push({ id: 'bookmark-remove-row-folder', title: 'Remove folder bookmark', icon: 'bi-bookmark-x', shortcut: sc['bookmark-remove-row-folder'] });
                 rowPart.push({ id: 'terminal-here', title: 'Open terminal here', icon: 'bi-terminal', shortcut: sc['terminal-here'] });
             }
+            if (row.type === 'file') {
+                rowPart.push({ id: 'view', title: 'View', icon: 'bi-eye' });
+                rowPart.push({ id: 'edit', title: 'Edit', icon: 'bi-pencil' });
+            }
             rowPart.push(
                 { id: 'rename', title: 'Rename', icon: 'bi-input-cursor-text', shortcut: sc['rename'] },
                 { id: 'delete', title: 'Delete', icon: 'bi-trash', shortcut: sc['delete'] }
@@ -27769,6 +29803,7 @@ class FmFileManagerTable extends FmTable {
             if (headIds.has(a.id)) continue;
             if (rowIds.has(a.id)) continue;
             if (a.id === 'create-new-folder' || a.id === 'create-new-file' || a.id === 'upload' || a.id === 'refresh') continue;
+            if ((a.id === 'view' || a.id === 'edit') && row.type !== 'file') continue;
             if (a.id === 'download' && (headIds.has('download') || rowIds.has('download'))) continue;
             if (a.id === 'open-in-new-tab' && (headIds.has('open-in-new-tab') || rowIds.has('open-in-new-tab'))) continue;
             if (a.id === 'extract' && rowIds.has('extract')) continue;
@@ -27977,6 +30012,10 @@ class FmFileManagerTable extends FmTable {
             return this._folderNavigatePath(payload.selectedRow) === null;
         }
 
+        if (actionId === 'edit') {
+            if (!single || !payload.selectedRow || payload.selectedRow.type !== 'file') return true;
+        }
+
         if (actionId === 'rename' || actionId === 'open-location') {
             if (!single || !payload.selectedRow) return true;
         }
@@ -28121,6 +30160,7 @@ class FmFileManagerTable extends FmTable {
             })
             .catch((err) => {
                 if (seq !== this._openSeq) return;
+                if (err && String(err.message || err).toLowerCase() === 'unauthorized') return;
                 console.error('Load folder failed', err);
                 this._pendingRestoreChildName = null;
                 this._pendingKeyboardAnchor = null;
@@ -28431,7 +30471,10 @@ class FmFileManagerTable extends FmTable {
             actions.push({ id: 'open-location', icon: 'bi-folder-symlink', title: 'Open containing folder' });
             actions.push(row.type === 'folder'
                 ? { id: 'open', icon: 'bi-folder2-open', title: 'Open' }
-                : { id: 'download', icon: 'bi-download', title: FM_DOWNLOAD_ACTION_TITLE });
+                : { id: 'edit', icon: 'bi-pencil', title: 'Edit' });
+            if (row.type !== 'folder') {
+                actions.push({ id: 'download', icon: 'bi-download', title: FM_DOWNLOAD_ACTION_TITLE });
+            }
             actions.push({ id: 'delete', icon: 'bi-trash', title: 'Delete' });
             return actions.map(rowBtn).join('');
         }
@@ -28439,6 +30482,7 @@ class FmFileManagerTable extends FmTable {
             actions.push({ id: 'open',     icon: 'bi-folder2-open',     title: 'Open' });
             actions.push({ id: 'open-in-new-tab', icon: 'bi-box-arrow-up-right', title: 'Open in new tab' });
         } else {
+            actions.push({ id: 'edit',     icon: 'bi-pencil',           title: 'Edit' });
             actions.push({ id: 'download', icon: 'bi-download',         title: FM_DOWNLOAD_ACTION_TITLE });
             if (FmFileManagerTable.isArchiveFile(row.name)) {
                 actions.push({ id: 'extract', icon: 'bi-arrows-expand', title: 'Extract' });
@@ -28451,14 +30495,14 @@ class FmFileManagerTable extends FmTable {
 
     _handleGetAllFolderSizes(btn) {
         const folderRows = (this.rows || []).filter(r => r.type === 'folder');
-        if (folderRows.length === 0) return;
+        const fileRows = (this.rows || []).filter(r => r.type === 'file');
+        if (folderRows.length === 0 && fileRows.length === 0) return;
 
         const btnIcon = btn && btn.querySelector('i');
         if (btn)     btn.disabled = true;
         if (btnIcon) btnIcon.classList.add('fm-rotating');
 
-        const basePath = this._currentPath.replace(/\/$/, '');
-        let pending    = folderRows.length;
+        let pending = folderRows.length + (fileRows.length ? 1 : 0);
 
         const onDone = () => {
             pending--;
@@ -28483,6 +30527,43 @@ class FmFileManagerTable extends FmTable {
                 })
                 .catch(() => { this.setFolderSize(row.name, null); onDone(); });
         });
+
+        if (fileRows.length) {
+            const path = this._currentPath;
+            requireAuthFetch(this._ajaxUrl + '?' + new URLSearchParams({ action: 'open', folder: path }))
+                .then(r => r.json())
+                .then(data => {
+                    if (data && data.status === 'ok' && data.files && typeof data.files === 'object') {
+                        fileRows.forEach((row) => {
+                            const meta = data.files[row.name];
+                            const bytes = meta && meta.size != null ? meta.size : null;
+                            this.setFileSize(row.name, bytes);
+                        });
+                    }
+                    onDone();
+                })
+                .catch(() => onDone());
+        }
+    }
+
+    /**
+     * Store the byte size for a file row and update the Size column on the current page.
+     * @param {string} rowName
+     * @param {number|null} bytes
+     */
+    setFileSize(rowName, bytes) {
+        const row = (Array.isArray(this._allRows) && this._allRows.length ? this._allRows : this.rows)
+            .find(r => r.type === 'file' && r.name === rowName);
+        if (row) row.size = (bytes != null && bytes >= 0) ? bytes : null;
+
+        if (!this.tableEl) return;
+        const tr = this.tableEl.querySelector(`tbody tr[data-type="file"][data-name="${this.escapeAttr(rowName)}"]`);
+        if (!tr) return;
+        const sizeCell = tr.querySelector('.fm-table-col-size');
+        if (!sizeCell) return;
+        sizeCell.textContent = (bytes != null && bytes >= 0)
+            ? FmFileManagerTable.bytesToSize(bytes)
+            : '\u2014';
     }
 
     _fetchAllFolderSizes(data) {
@@ -28563,10 +30644,23 @@ class FmFileManagerTable extends FmTable {
             this._navigateFolder(target);
         } else if (FmFileManagerTable.isImagePreviewExt(row.ext, row.name)) {
             this._openImageViewerForRow(row);
+        } else if (e && this._textOpenRow(row)) {
+            this.handleAction('edit', { selectedRows: [row], selectedRow: row });
         } else {
             const fullPath = this._currentPath.replace(/\/$/, '') + '/' + row.name;
             this._downloadSingleFileViaIframe(fullPath);
         }
+    }
+
+    /**
+     * A file Space can view and double-click can edit. Images and archives stay on their own open path.
+     * @param {Object} row
+     * @returns {boolean}
+     */
+    _textOpenRow(row) {
+        return !!(row && row.type === 'file'
+            && !FmFileManagerTable.isImagePreviewExt(row.ext, row.name)
+            && !FmFileManagerTable.isArchiveFile(row.name));
     }
 
     /**

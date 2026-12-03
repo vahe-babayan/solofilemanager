@@ -45,6 +45,13 @@ $dirA = installCopy('a', 'pass-A-12345', ["\$FM_FILE_OPS_MODE = 'auto';" => "\$F
 installCopy('b', 'pass-B-12345');
 installCopy('c', 'pass-C-12345', ['$FM_ALLOWED_IPS = [];' => "\$FM_ALLOWED_IPS = ['10.0.0.1'];"]);
 
+$taken = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.2);
+if (is_resource($taken)) {
+    fclose($taken);
+    fwrite(STDERR, "Port {$port} is already in use, so these tests would talk to another server.\nStop that server, or run: php tests/http.php --port=ANOTHER\n");
+    exit(2);
+}
+
 $server = proc_open(
     // max_input_vars as on most hosts: long selections must still arrive in full (fm_lists).
     [PHP_BINARY, '-d', 'session.save_path=' . $sessions, '-d', 'max_input_vars=1000', '-S', '127.0.0.1:' . $port, '-t', $www],
@@ -55,8 +62,27 @@ if (!is_resource($server)) {
     fwrite(STDERR, "Cannot start the PHP built-in server\n");
     exit(2);
 }
-for ($i = 0; $i < 50 && @fsockopen('127.0.0.1', $port) === false; $i++) {
+$ready = false;
+for ($i = 0; $i < 50; $i++) {
+    $st = proc_get_status($server);
+    if (!$st['running']) {
+        proc_close($server);
+        fwrite(STDERR, "The PHP server exited before it listened on {$port}. See {$base}/server.log\n");
+        exit(2);
+    }
+    $up = @fsockopen('127.0.0.1', $port);
+    if (is_resource($up)) {
+        fclose($up);
+        $ready = true;
+        break;
+    }
     usleep(100000);
+}
+if (!$ready) {
+    proc_terminate($server);
+    proc_close($server);
+    fwrite(STDERR, "The PHP server did not answer on {$port}\n");
+    exit(2);
 }
 
 /** Minimal browser: cookie jar + requests. */
@@ -111,8 +137,11 @@ final class Browser {
 
     public function state(string $url): string {
         [, $page] = $this->req($url);
-        if (strpos($page, 'fm-login-input') !== false) return 'login';
-        if (strpos($page, 'fm-table-config-btn') !== false) return 'app';
+        // The file manager HTML references fm-login-input inside shared JS; match real elements, app first.
+        if (strpos($page, 'id="fm-table-config-btn"') !== false) return 'app';
+        if (strpos($page, 'id="fm-login-input"') !== false) return 'login';
+        if (strpos($page, 'id="fm-pwd-new"') !== false) return 'set-password';
+        if (strpos($page, 'Setup required') !== false) return 'setup';
         return 'other';
     }
 
@@ -603,6 +632,24 @@ try {
     check('summary of items from different folders has no single location', ($inf['count'] ?? 0) === 2 && $inf['location'] === null && !empty($inf['modified_min']), $body);
     rmTree($dirA . '/info');
     @unlink($outside . '/secret.txt');
+
+    section('Text view and checksums');
+    mkdir($dirA . '/view-io', 0775, true);
+    file_put_contents($dirA . '/view-io/note.txt', "Hello http\n");
+    file_put_contents($dirA . '/view-io/twin-a.txt', "same bytes\n");
+    file_put_contents($dirA . '/view-io/twin-b.txt', "same bytes\n");
+    [, $body] = $br->post($u('a'), ['action' => 'file-read', 'in' => 'view-io', 'name' => 'note.txt']);
+    $fr = json_decode($body, true) ?: [];
+    check('file-read: UTF-8 text file', ($fr['status'] ?? '') === 'success' && ($fr['text'] ?? '') === "Hello http\n" && !empty($fr['editable']), $body);
+    [, $body] = $br->post($u('a'), ['action' => 'file-write', 'in' => 'view-io', 'name' => 'note.txt', 'text' => "Changed\n", 'encoding' => 'UTF-8', 'bom' => '0', 'eol' => 'lf', 'mode' => 'replace']);
+    check('file-write: replace in place', strpos($body, '"status":"success"') !== false && file_get_contents($dirA . '/view-io/note.txt') === "Changed\n", $body);
+    [, $body] = $br->req($u('a') . '?action=get-info&path=' . rawurlencode($dirA . '/view-io/note.txt'));
+    $gi = json_decode($body, true) ?: [];
+    check('Get info: MD5 and SHA-256 on a file', strlen((string)($gi['md5'] ?? '')) === 32 && strlen((string)($gi['sha256'] ?? '')) === 64, $body);
+    [, $body] = $br->post($u('a'), ['action' => 'get-info-multi', 'paths[]' => [$dirA . '/view-io/twin-a.txt', $dirA . '/view-io/twin-b.txt']]);
+    $inf = $infoOf($body);
+    check('Get info multi: two files with the same contents', !empty($inf['contents_compare']['match']), json_encode($inf['contents_compare'] ?? null));
+    rmTree($dirA . '/view-io');
 
     section('Convert encoding');
     $ruText = "Бюджет на 2026 год утверждён.\nОтчёт готов, счёт оплачен.\n";
