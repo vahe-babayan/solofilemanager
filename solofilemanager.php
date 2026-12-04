@@ -11097,15 +11097,33 @@ body.fm-popup-dragging * {
     box-shadow: none;
 }
 
-.fm-popup-container .fm-buttons .fm-popup-close-btn,
-.fm-popup-container .fm-buttons .fm-popup-grey-btn {
+.fm-popup-container .fm-buttons .fm-popup-close-btn:not(.fm-popup-primary-btn),
+.fm-popup-container .fm-buttons .fm-popup-grey-btn:not(.fm-popup-primary-btn) {
     background: #e6e6e6;
     border: 1px solid rgba(0, 0, 0, 0.1);
 }
 
-.fm-popup-container .fm-buttons .fm-popup-close-btn:hover,
-.fm-popup-container .fm-buttons .fm-popup-grey-btn:hover {
+.fm-popup-container .fm-buttons .fm-popup-close-btn:not(.fm-popup-primary-btn):hover,
+.fm-popup-container .fm-buttons .fm-popup-grey-btn:not(.fm-popup-primary-btn):hover {
     background: #d8d8d8;
+}
+
+/* One footer button: always the accent (Close / OK dismiss dialogs). */
+.fm-popup-container .fm-buttons > .fm-popup-action-button:only-child {
+    background-color: var(--main-color);
+    color: #fff;
+    border: 1px solid transparent;
+}
+
+.fm-popup-container .fm-buttons > .fm-popup-action-button:only-child:hover {
+    background-color: var(--main-color-hover);
+}
+
+.fm-popup-container .fm-buttons > .fm-popup-action-button:only-child .fm-popup-btn-kbd {
+    background: rgba(255, 255, 255, 0.22);
+    border-color: rgba(255, 255, 255, 0.35);
+    color: #fff;
+    box-shadow: none;
 }
 
 .fm-popup-container .fm-buttons .fm-popup-grey-btn[data-fm-popup-btn="Reset"] {
@@ -20341,7 +20359,7 @@ class FmServerInfoPopup extends FmPopup {
         if (!t.exists) {
             return name + ' — empty (not created yet)';
         }
-        const link = '<a href="#" class="fm-info-trash-open" title="Open Trash">' + name + '</a>';
+        const link = '<button type="button" class="fm-link-btn fm-info-trash-open" title="Open Trash">' + name + '</button>';
         const n = Number(t.items) || 0;
         if (!n) {
             return link + ' — empty';
