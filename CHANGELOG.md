@@ -2,6 +2,19 @@
 
 All notable changes to SoloFileManager are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.10.1] - 2026-12-04
+
+### Changed
+
+- Dialogs (FmPopup): light Ubuntu-style surface, neutral backdrop, title on the card with close on the top right, pill footer buttons; default width 460px (copy/move destination 560px); footer actions stay on one row with slightly smaller pills; Cancel and Close use a light gray fill so they read as buttons
+- Keyboard shortcuts: search field, single-column list with shortcuts on the right in pill key caps, wider dialog, Close in the footer
+- Server info: shorter table (PHP version, SAPI, OS and server software on separate lines; merged PHP limits and server clock); darker label column; Close instead of OK; width 720px
+- Read-only popups (Server info, Get info, file types, masks help): Close instead of OK; notice popups still use OK
+
+### Removed
+
+- Server info rows that duplicated Configuration (file ops mode, session idle lock, IP allowlist counts) or were mainly for operators (SoloFileManager version, status-files folder path)
+
 ## [1.10.0] - 2026-12-03
 
 ### Added

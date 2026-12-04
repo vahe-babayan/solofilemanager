@@ -8,7 +8,7 @@ declare(strict_types=1);
  */
 
 /** Product version (semver). Shown in UI / server info. */
-const SOLOFILEMANAGER_VERSION = '1.10.0';
+const SOLOFILEMANAGER_VERSION = '1.10.1';
 
 // Set max execution time to 1 day (86400 seconds)
 @set_time_limit(86400);
@@ -7052,7 +7052,6 @@ if (isset($_GET['action']) && $_GET['action'] === 'get-server-info') {
         'post_max_size'        => (string)ini_get('post_max_size'),
         'timezone'             => date_default_timezone_get(),
         'root_path'            => $ROOT_DIR,
-        'state_dir'            => fmStateDir(),
         'temp_dir'             => sys_get_temp_dir(),
         'disk_free_bytes'      => $rootFree !== false ? $rootFree : null,
         'disk_total_bytes'     => $rootTotal !== false ? $rootTotal : null,
@@ -9504,8 +9503,14 @@ $csrfToken = fmCsrfToken();
 /* SoloFileManager inline styles — layout, popup, table, tree, setup/login. */
 :root {
     --main-color: #da615b;
+    --main-color-hover: #c45550;
     --main-color-alpha-40: #da615b40;
     --fm-ls-width: 250px;
+    --fm-popup-surface: #fafafa;
+    --fm-popup-border: rgba(0, 0, 0, 0.08);
+    --fm-popup-title: #2a2a2a;
+    --fm-popup-muted: #5e5e5e;
+    --fm-popup-key-bg: #ececec;
 }
 
 html * {
@@ -10141,7 +10146,7 @@ html:has(.fm-table-wrapper) body {
     width: 100%;
     opacity: 0;
     display: none;
-    background-color: rgba(94, 110, 141, .6);
+    background-color: rgba(0, 0, 0, 0.35);
     transition: opacity .2s;
     z-index: 100;
 }
@@ -10158,12 +10163,13 @@ html:has(.fm-table-wrapper) body {
     position: absolute;
     top: 50%;
     left: 50%;
-    width: 90%;
-    max-width: 400px;
+    width: 92%;
+    max-width: 460px;
     max-height: min(90vh, calc(100vh - 24px));
-    background: #fff;
-    border-radius: 5px;
-    box-shadow: 0 0 20px rgba(0, 0, 0, .2);
+    background: var(--fm-popup-surface);
+    border: 1px solid var(--fm-popup-border);
+    border-radius: 12px;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.18);
     transform: translate3d(-50%, -50%, 0);
     backface-visibility: hidden;
     box-sizing: border-box;
@@ -10178,11 +10184,12 @@ html:has(.fm-table-wrapper) body {
 
 .fm-popup-container label input[type=text] {
     width: 100%;
-    padding: 6px;
-    border-radius: 5px;
-    border: 1px solid #dee2e6;
-    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid #c4c4c4;
+    margin-top: 8px;
     display: block;
+    background: #fff;
     transition: border-color 300ms, box-shadow 300ms;
 }
 
@@ -10195,21 +10202,28 @@ html:has(.fm-table-wrapper) body {
 .fm-popup-container .fm-popup-header {
     position: relative;
     flex-shrink: 0;
-    height: 42px;
-    padding-left: 20px;
-    padding-right: 30px;
+    min-height: 48px;
+    padding: 14px 16px 6px;
+    padding-right: 52px;
     display: flex;
     align-items: center;
-    color: #fff;
-    font-weight: 500;
-    font-size: 15px;
-    border-top-left-radius: 5px;
-    border-top-right-radius: 5px;
-    background-color: var(--main-color);
+    background: transparent;
+    border-top-left-radius: 12px;
+    border-top-right-radius: 12px;
+}
+
+.fm-popup-container .fm-popup-header-title {
+    font-size: 17px;
+    font-weight: 600;
+    color: var(--fm-popup-title);
+    line-height: 1.25;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .fm-popup-container .fm-popup-header.fm-popup-header--no-close {
-    padding-right: 20px;
+    padding-right: 16px;
 }
 
 /* Popups move by their title bar (FmPopup._bindDrag). */
@@ -10233,7 +10247,9 @@ body.fm-popup-dragging * {
     overflow-x: hidden;
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;
-    padding: 22px 18px;
+    padding: 8px 20px 16px;
+    color: #2a2a2a;
+    line-height: 1.45;
 }
 .fm-popup-container .fm-popup-content > p {
     margin-top: 1em;
@@ -10352,9 +10368,6 @@ body.fm-popup-dragging * {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
 }
-.fm-file-view-popup .fm-popup-container .fm-buttons [data-fm-popup-btn="Save as copy"] {
-    background-color: var(--main-color);
-}
 .fm-file-view-popup .fm-popup-container {
     height: min(760px, calc(100vh - 40px));
     width: min(1100px, 94vw);
@@ -10409,23 +10422,28 @@ body.fm-popup-dragging * {
     opacity: .45;
 }
 .fm-file-view-popup .fm-popup-header {
-    padding-right: 76px;
+    padding-right: 96px;
 }
 .fm-file-view-popup .fm-file-view-full {
     position: absolute;
-    top: 50%;
-    right: 40px;
-    width: 30px;
-    height: 30px;
+    top: 10px;
+    right: 52px;
+    width: 36px;
+    height: 36px;
     margin: 0;
     padding: 0;
     border: 0;
+    border-radius: 50%;
     background: transparent;
-    color: #fff;
+    color: var(--fm-popup-muted);
     cursor: pointer;
-    transform: translateY(-50%);
     font-size: 16px;
-    line-height: 30px;
+    line-height: 36px;
+    text-align: center;
+    transition: background-color 200ms;
+}
+.fm-file-view-popup .fm-file-view-full:hover {
+    background: rgba(0, 0, 0, 0.06);
 }
 .fm-file-view-popup.fm-file-view-fullscreen .fm-popup-container {
     top: 0;
@@ -11004,91 +11022,135 @@ body.fm-popup-dragging * {
 .fm-popup-container .fm-buttons {
     flex-shrink: 0;
     display: flex;
-    min-height: 52px;
-    align-items: stretch;
-    border-bottom-left-radius: 5px;
-    border-bottom-right-radius: 5px;
-    overflow: hidden;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px 14px;
+    border-bottom-left-radius: 12px;
+    border-bottom-right-radius: 12px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
 }
 
 .fm-popup-container .fm-buttons .fm-popup-action-button {
-    min-height: 52px;
-    background-color: var(--main-color);
-    color: #fff;
+    flex: 0 0 auto;
+    min-height: 0;
     border: none;
+    border-radius: 999px;
     text-align: center;
     cursor: pointer;
-    flex: 1 1 auto;
-    font-size: 14px;
-    transition: all 200ms;
+    font-size: 13px;
+    transition: background-color 200ms, color 200ms, border-color 200ms;
     font-weight: 600;
-    display: flex;
-    flex-direction: column;
+    display: inline-flex;
+    flex-direction: row;
     align-items: center;
     justify-content: center;
-    gap: 2px;
-    padding: 6px 8px;
-    line-height: 1.15;
+    gap: 6px;
+    padding: 7px 14px;
+    line-height: 1.2;
+    white-space: nowrap;
+    background: transparent;
+    color: var(--fm-popup-title);
 }
 
 .fm-popup-container .fm-buttons .fm-popup-btn-label {
-    display: block;
+    display: inline;
 }
 
 .fm-popup-container .fm-buttons .fm-popup-btn-kbd {
-    display: block;
-    font-size: 10px;
+    display: inline-block;
+    min-width: 1.4em;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--fm-popup-key-bg);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    font-size: 11px;
     font-weight: 500;
-    opacity: 0.88;
     letter-spacing: 0.02em;
+    box-shadow: 0 1px 0 rgba(0, 0, 0, 0.06);
 }
 
 .fm-popup-container .fm-buttons .fm-popup-action-button:focus {
-    border: none;
     outline: 0;
-    box-shadow: inset 0 -3px 0 rgba(0, 0, 0, 0.25);
 }
 
-.fm-popup-container .fm-buttons .fm-popup-action-button+.fm-popup-action-button {
-    border-left: 1px solid #fff;
+.fm-popup-container .fm-buttons .fm-popup-action-button:focus-visible {
+    box-shadow: 0 0 0 3px var(--main-color-alpha-40);
 }
 
+.fm-popup-container .fm-buttons .fm-popup-primary-btn {
+    background-color: var(--main-color);
+    color: #fff;
+    border: 1px solid transparent;
+}
+
+.fm-popup-container .fm-buttons .fm-popup-primary-btn:hover {
+    background-color: var(--main-color-hover);
+}
+
+.fm-popup-container .fm-buttons .fm-popup-primary-btn .fm-popup-btn-kbd {
+    background: rgba(255, 255, 255, 0.22);
+    border-color: rgba(255, 255, 255, 0.35);
+    color: #fff;
+    box-shadow: none;
+}
+
+.fm-popup-container .fm-buttons .fm-popup-close-btn,
 .fm-popup-container .fm-buttons .fm-popup-grey-btn {
-    background-color: #b3b3b3;
+    background: #e6e6e6;
+    border: 1px solid rgba(0, 0, 0, 0.1);
+}
+
+.fm-popup-container .fm-buttons .fm-popup-close-btn:hover,
+.fm-popup-container .fm-buttons .fm-popup-grey-btn:hover {
+    background: #d8d8d8;
 }
 
 .fm-popup-container .fm-buttons .fm-popup-grey-btn[data-fm-popup-btn="Reset"] {
     background-color: var(--main-color);
+    color: #fff;
+}
+
+.fm-popup-container .fm-buttons .fm-popup-grey-btn[data-fm-popup-btn="Reset"]:hover {
+    background-color: var(--main-color-hover);
 }
 
 .fm-popup-container .fm-popup-close {
     position: absolute;
-    top: 50%;
-    right: 8px;
-    width: 30px;
-    height: 30px;
-    color: #fff;
+    top: 10px;
+    right: 10px;
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    color: var(--fm-popup-muted);
     cursor: pointer;
-    transform: translateY(-50%);
+    transition: background-color 200ms;
+}
+
+.fm-popup-container .fm-popup-close:hover {
+    background: rgba(0, 0, 0, 0.06);
 }
 
 .fm-popup-container .fm-popup-close::before,
 .fm-popup-container .fm-popup-close::after {
     content: '';
     position: absolute;
-    top: 14px;
+    top: 50%;
+    left: 50%;
     width: 14px;
-    height: 3px;
-    background-color: #fff;
+    height: 2px;
+    margin-top: -1px;
+    margin-left: -7px;
+    background-color: var(--fm-popup-muted);
 }
 
 .fm-popup-container .fm-popup-close::before {
-    left: 8px;
     transform: rotate(45deg);
 }
 
 .fm-popup-container .fm-popup-close::after {
-    right: 8px;
     transform: rotate(-45deg);
 }
 
@@ -11619,7 +11681,7 @@ button.fm-popup-action-button.fm-popup-btn-disabled,
 .fm-info-table th {
     width: 30%;
     font-weight: 600;
-    color: var(--muted-text, #6c757d);
+    color: var(--fm-popup-title, #2a2a2a);
     white-space: nowrap;
 }
 
@@ -11757,6 +11819,169 @@ button.fm-popup-action-button.fm-popup-btn-disabled,
     font-weight: 500;
     color: var(--muted-text, #6c757d);
     white-space: nowrap;
+}
+
+/* Keyboard shortcuts dialog (Ubuntu / GNOME–style) */
+.fm-shortcuts-popup .fm-popup-container {
+    max-width: min(820px, 94vw);
+    width: 94%;
+}
+.fm-shortcuts-popup .fm-popup-header {
+    display: grid;
+    grid-template-columns: 36px 1fr 36px;
+    align-items: center;
+    gap: 0;
+    padding: 14px 10px 6px;
+}
+.fm-shortcuts-popup .fm-popup-header-title {
+    grid-column: 2;
+    text-align: center;
+}
+.fm-shortcuts-popup .fm-popup-header.fm-popup-header--no-close {
+    grid-template-columns: 1fr;
+    padding-right: 16px;
+}
+.fm-shortcuts-popup .fm-popup-header.fm-popup-header--no-close .fm-popup-header-title {
+    grid-column: 1;
+}
+.fm-shortcuts-popup .fm-popup-close {
+    position: relative;
+    top: auto;
+    right: auto;
+    grid-column: 3;
+    justify-self: end;
+}
+.fm-shortcuts-popup .fm-shortcuts-search {
+    width: 100%;
+    margin: 0 0 12px;
+    padding: 10px 12px 10px 36px;
+    border: 1px solid #c4c4c4;
+    border-radius: 8px;
+    background: #fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='%235e5e5e' viewBox='0 0 16 16'%3E%3Cpath d='M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.1zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0'/%3E%3C/svg%3E") no-repeat 12px 50%;
+    font: inherit;
+    font-size: 14px;
+}
+.fm-shortcuts-popup .fm-shortcuts-search:focus {
+    outline: none;
+    border-color: var(--main-color);
+    box-shadow: 0 0 0 3px var(--main-color-alpha-40);
+}
+.fm-shortcuts-popup .fm-shortcuts-sheet {
+    font-size: 14px;
+}
+.fm-shortcuts-popup .fm-shortcuts-section {
+    margin: 0 0 1.25rem;
+}
+.fm-shortcuts-popup .fm-shortcuts-section:last-child {
+    margin-bottom: 0;
+}
+.fm-shortcuts-popup .fm-shortcuts-section-title {
+    margin: 0 0 8px;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: normal;
+    text-transform: none;
+    color: var(--fm-popup-title);
+}
+.fm-shortcuts-popup .fm-shortcuts-section-title:first-child {
+    margin-top: 0;
+}
+.fm-shortcuts-popup .fm-shortcuts-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+.fm-shortcuts-popup .fm-shortcuts-item {
+    display: grid;
+    grid-template-columns: 1fr minmax(9rem, auto);
+    align-items: center;
+    gap: 12px 16px;
+    padding: 5px 0;
+}
+.fm-shortcuts-popup .fm-shortcuts-item .fm-shortcuts-desc {
+    justify-self: start;
+    min-width: 0;
+    font-size: 14px;
+    line-height: 1.4;
+    color: var(--fm-popup-title);
+}
+.fm-shortcuts-popup .fm-shortcuts-item .fm-shortcuts-keys {
+    justify-self: end;
+    text-align: right;
+    max-width: none;
+}
+.fm-shortcuts-popup .fm-shortcuts-kbd-row {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+}
+.fm-shortcuts-popup .fm-shortcuts-sheet .fm-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.75em;
+    min-height: 1.85em;
+    margin: 0;
+    padding: 4px 10px;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: 0.02em;
+    text-align: center;
+    color: var(--fm-popup-title);
+    vertical-align: middle;
+    border-radius: 999px;
+    background: var(--fm-popup-key-bg);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 1px 0 rgba(0, 0, 0, 0.06);
+}
+.fm-shortcuts-popup .fm-shortcuts-plus {
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--fm-popup-muted);
+    padding: 0 2px;
+    line-height: 1;
+}
+.fm-shortcuts-popup .fm-shortcuts-alt {
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--fm-popup-muted);
+    padding: 0 4px;
+}
+.fm-shortcuts-popup .fm-shortcuts-mac {
+    display: inline-block;
+    margin-left: 5px;
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--fm-popup-muted);
+    vertical-align: middle;
+}
+.fm-shortcuts-popup .fm-shortcuts-footnote {
+    margin: 14px 0 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--fm-popup-muted);
+}
+.fm-shortcuts-popup .fm-popup-content .fm-shortcuts-footnote:first-child {
+    margin-top: 0;
+}
+.fm-shortcuts-popup .fm-popup-container .fm-buttons .fm-popup-action-button {
+    min-width: 6.5rem;
+}
+@media (max-width: 560px) {
+    .fm-shortcuts-popup .fm-shortcuts-item {
+        grid-template-columns: 1fr;
+        gap: 4px;
+    }
+    .fm-shortcuts-popup .fm-shortcuts-item .fm-shortcuts-keys {
+        justify-self: end;
+        text-align: right;
+    }
 }
 
 /* Change permissions (chmod) popup */
@@ -12008,6 +12233,9 @@ button.fm-popup-action-button.fm-popup-btn-disabled,
 }
 
 /* Terminal here popup */
+.fm-terminal-popup .fm-popup-header {
+    padding-right: 96px;
+}
 .fm-terminal-popup .fm-popup-container {
     height: min(94vh, 980px);
     max-height: min(96vh, calc(100vh - 8px));
@@ -12516,32 +12744,32 @@ button.fm-popup-action-button.fm-popup-btn-disabled,
     flex-shrink: 0;
 }
 
-/* Gear in terminal popup header (vertically centered, left of close) */
+/* Gear in terminal popup header (left of close) */
 .fm-popup-header .fm-terminal-settings-btn {
     position: absolute;
-    top: 50%;
-    right: 40px;
-    transform: translateY(-50%);
+    top: 10px;
+    right: 52px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 28px;
-    height: 28px;
+    width: 36px;
+    height: 36px;
     padding: 0;
     border: none;
-    border-radius: 6px;
+    border-radius: 50%;
     background: transparent;
-    color: #fff;
+    color: var(--fm-popup-muted);
     font-size: 16px;
     line-height: 1;
     cursor: pointer;
+    transition: background-color 200ms;
 }
 .fm-popup-header .fm-terminal-settings-btn i {
     display: block;
     line-height: 1;
 }
 .fm-popup-header .fm-terminal-settings-btn:hover {
-    background: rgba(255, 255, 255, .18);
+    background: rgba(0, 0, 0, 0.06);
 }
 
 .fm-table-action-btn i {
@@ -15559,7 +15787,7 @@ class FmPopup {
      * @param {boolean} [options.submitOnEnter=false] - If true, pressing Enter in a text field clicks the primary button
      * @param {boolean} [options.showKeyboardHints=true] - Show Ctrl+Enter (⌘↵ on Mac) on primary submit; Escape on cancel and on single OK-dismiss dialogs
      * @param {string} [options.className=''] - Extra class on root popup element
-     * @param {string} [options.maxWidth='400px']
+     * @param {string} [options.maxWidth='460px']
      * @param {() => void} [options.onBeforeShow]
      * @param {() => void} [options.onAfterShow]
      * @param {() => void} [options.onBeforeHide]
@@ -15576,7 +15804,7 @@ class FmPopup {
             submitOnEnter: false,
             showKeyboardHints: true,
             className: '',
-            maxWidth: '400px',
+            maxWidth: '460px',
             animationDuration: 200,
             /** Title bar can be dragged to move the popup (see _bindDrag). */
             draggable: true,
@@ -16340,7 +16568,7 @@ class FmPatternHelpPopup extends FmPopup {
             className: 'fm-help-popup',
             maxWidth: '640px',
             content: FmPatternHelpPopup._html(),
-            buttons: [{ label: 'OK', primary: true, close: true }],
+            buttons: [{ label: 'Close', primary: true, close: true }],
             closeOnBackdrop: true,
             closeOnEscape: true,
             onAfterShow() {
@@ -19654,7 +19882,7 @@ class FmGetInfoPopup extends FmPopup {
         super({
             title:    'Info',
             content:  '<div class="fm-info-loading fm-info-loading--' + (isFolder ? 'folder' : 'file') + ' ta-c"><span class="fm-spinner"></span> Loading\u2026</div>',
-            buttons:  [{ label: 'OK', primary: true, close: true }],
+            buttons:  [{ label: 'Close', primary: true, close: true }],
             maxWidth: '480px',
             ...rest
         });
@@ -19841,7 +20069,7 @@ class FmGetInfoMultiPopup extends FmPopup {
             title:    'Info: ' + paths.length.toLocaleString() + ' items',
             content:  '<div class="fm-info-loading fm-info-loading--multi ta-c"><span class="fm-spinner"></span> ' +
                 '<span class="fm-info-multi-progress">Counting\u2026</span></div>',
-            buttons:  [{ label: 'OK', primary: true, close: true }],
+            buttons:  [{ label: 'Close', primary: true, close: true }],
             maxWidth: '520px',
             ...rest
         });
@@ -19990,7 +20218,7 @@ class FmTypesPopup extends FmPopup {
             className: 'fm-types-popup',
             maxWidth: '520px',
             content: FmTypesPopup._tableHtml(types),
-            buttons: [{ label: 'OK', primary: true, close: true }],
+            buttons: [{ label: 'Close', primary: true, close: true }],
             closeOnBackdrop: true,
             closeOnEscape: true,
             ...options,
@@ -20048,8 +20276,8 @@ class FmServerInfoPopup extends FmPopup {
         super({
             title:    'Server info',
             content:  '<div class="fm-info-loading fm-info-loading--server ta-c"><span class="fm-spinner"></span> Loading\u2026</div>',
-            buttons:  [{ label: 'OK', primary: true, close: true }],
-            maxWidth: '620px',
+            buttons:  [{ label: 'Close', primary: true, close: true }],
+            maxWidth: '720px',
             ...rest
         });
         this._ajaxUrl = ajaxUrl;
@@ -20132,48 +20360,35 @@ class FmServerInfoPopup extends FmPopup {
         const execLine = typeof data.exec_available === 'boolean'
             ? FmPopup.escapeHtml(data.exec_available ? 'Available' : 'Disabled (php.ini disable_functions)')
             : esc(null);
-        const fileOpsLine = FmServerInfoPopup._fileOpsModeLine(data.file_ops_mode);
-        const idleLine = FmServerInfoPopup._idleTimeoutLine(data.idle_timeout_minutes);
-        const ipCount = Number(data.allowed_ips_count) || 0;
-        const proxyCount = Number(data.trusted_proxies_count) || 0;
-        const ipLine = FmPopup.escapeHtml(
-            (ipCount > 0 ? 'On (' + ipCount + (ipCount === 1 ? ' entry' : ' entries') + ')' : 'Off (everyone)') +
-            (proxyCount > 0 ? ', ' + proxyCount + ' trusted ' + (proxyCount === 1 ? 'proxy' : 'proxies') : '')
-        );
         const authLine = data.auth_enabled === false
             ? '<span class="fm-info-danger">Off — anyone who knows this URL has full access</span>'
             : (data.auth_enabled === true ? 'On' : esc(null));
+        const rootPath = data.root_path != null ? String(data.root_path) : '';
         const rows = [
-            ['SoloFileManager version',        esc(data.solofilemanager_version)],
-            ['Authentication',        authLine],
-            ['PHP version',           esc(data.php_version)],
-            ['PHP exec()',            execLine],
-            ['File ops mode',         fileOpsLine],
-            ['Session idle lock',     idleLine],
-            ['IP allowlist',          ipLine],
-            ['Your IP',               esc(data.client_ip)],
-            ['PHP SAPI',              esc(data.php_sapi)],
-            ['Server software',       esc(data.server_software)],
-            ['Operating system',      esc(data.os)],
-            ['Time zone',             esc(data.timezone)],
-            ['Server time',           esc(data.server_time)],
-            ['Memory limit',          esc(data.memory_limit)],
-            ['Max execution time',    esc(
-                data.max_execution_time != null && String(data.max_execution_time).trim() !== ''
-                    ? String(data.max_execution_time) + ' s'
-                    : null
-            )],
-            ['Upload max filesize',   esc(data.upload_max_filesize)],
-            ['Post max size',         esc(data.post_max_size)],
-            ['Max input vars',        esc(data.max_input_vars)],
-            ['File manager root',     esc(data.root_path)],
-            ['Status files',          FmServerInfoPopup._stateDirLine(data)],
-            ['Disk (root volume)',    diskLine],
-            ['Trash',                 '<span class="fm-info-trash"><span class="fm-spinner"></span> Counting\u2026</span>'],
+            ['Authentication', authLine],
+            ['Your IP', esc(data.client_ip)],
+            ['PHP version', esc(data.php_version)],
+            ['PHP SAPI', esc(data.php_sapi)],
+            ['Operating system', esc(data.os)],
+            ['Server software', esc(data.server_software)],
+            ['PHP exec()', execLine],
+            ['PHP limits', FmServerInfoPopup._phpLimitsLine(data)],
+            ['Server time', FmServerInfoPopup._serverClockLine(data)],
+            ['File manager root', esc(rootPath), 'fm-info-ellipsis'],
+            ['Disk (root volume)', diskLine],
+            ['Trash', '<span class="fm-info-trash"><span class="fm-spinner"></span> Counting\u2026</span>'],
         ];
-        const rowsHtml = rows.map(([label, value]) =>
-            `<tr><th>${esc(label)}</th><td>${value}</td></tr>`
-        ).join('');
+        const rowsHtml = rows.map(([label, value, tdClass]) => {
+            let td = '<td';
+            if (tdClass) {
+                td += ' class="' + FmPopup.escapeAttr(tdClass) + '"';
+            }
+            if (label === 'File manager root' && rootPath.trim() !== '') {
+                td += ' title="' + FmPopup.escapeAttr(rootPath) + '"';
+            }
+            td += '>' + value + '</td>';
+            return '<tr><th>' + esc(label) + '</th>' + td + '</tr>';
+        }).join('');
         return `<table class="fm-info-table">${rowsHtml}</table>`;
     }
 
@@ -20185,52 +20400,48 @@ class FmServerInfoPopup extends FmPopup {
     }
 
     /**
-     * Human-readable label for solofilemanager.php $FM_FILE_OPS_MODE (get-server-info: file_ops_mode).
-     * @param {string|null|undefined} mode
-     * @returns {string} HTML (escaped)
-     */
-    static _fileOpsModeLine(mode) {
-        const raw = mode != null && String(mode).trim() !== ''
-            ? String(mode).toLowerCase().trim()
-            : 'auto';
-        let text;
-        if (raw === 'php') {
-            text = 'PHP only (compress, extract, copy/move, delete-stream, folder-size)';
-        } else if (raw === 'os' || raw === 'shell') {
-            text = 'OS / shell only (no PHP fallback)';
-        } else {
-            text = 'Auto (try OS when exec() is available, then PHP)';
-        }
-        return FmPopup.escapeHtml(text);
-    }
-
-    /**
-     * @param {number|string|null|undefined} minutes
-     * @returns {string} HTML (escaped)
-     */
-    static _idleTimeoutLine(minutes) {
-        const n = parseInt(minutes, 10);
-        if (n === 15 || n === 30 || n === 60 || n === 120) {
-            return FmPopup.escapeHtml(n + ' minutes (lock after idle; long jobs keep the session alive)');
-        }
-        return FmPopup.escapeHtml('Off');
-    }
-
-    /**
-     * Where download / archive status files go: PHP's temp folder, another writable folder, or none (then a broken
-     * connection cannot be followed up).
      * @param {Object} data - get-server-info answer
-     * @returns {string} HTML
+     * @returns {string} HTML (escaped)
      */
-    static _stateDirLine(data) {
+    static _phpLimitsLine(data) {
         const esc = FmPopup.escapeHtml;
-        const dir = data.state_dir ? String(data.state_dir).replace(/\\/g, '/') : '';
-        const tmp = data.temp_dir ? String(data.temp_dir).replace(/\\/g, '/').replace(/\/$/, '') : '';
-        if (!dir) {
-            return '<span class="fm-info-danger">' + esc('None writable (temp folder ' + (tmp || '?') + ' is not usable): ' +
-                'download and archive progress cannot be followed when a connection breaks') + '</span>';
+        const parts = [];
+        const mem = data.memory_limit != null ? String(data.memory_limit).trim() : '';
+        if (mem) parts.push('memory ' + mem);
+        const maxTime = data.max_execution_time;
+        if (maxTime != null && String(maxTime).trim() !== '') {
+            parts.push('max time ' + String(maxTime).trim() + ' s');
         }
-        return esc(dir) + (tmp && dir !== tmp ? esc(' (PHP temp folder ' + tmp + ' is not writable)') : '');
+        const upload = data.upload_max_filesize != null ? String(data.upload_max_filesize).trim() : '';
+        if (upload) parts.push('upload ' + upload);
+        const post = data.post_max_size != null ? String(data.post_max_size).trim() : '';
+        if (post) parts.push('post ' + post);
+        const vars = data.max_input_vars != null ? String(data.max_input_vars).trim() : '';
+        if (vars) parts.push('max input vars ' + vars);
+        if (!parts.length) {
+            return esc('\u2014');
+        }
+        return esc(parts.join(' \u00b7 '));
+    }
+
+    /**
+     * @param {Object} data - get-server-info answer
+     * @returns {string} HTML (escaped)
+     */
+    static _serverClockLine(data) {
+        const esc = FmPopup.escapeHtml;
+        const tz = data.timezone != null ? String(data.timezone).trim() : '';
+        const time = data.server_time != null ? String(data.server_time).trim() : '';
+        if (tz && time) {
+            return esc(tz + ' \u00b7 ' + time);
+        }
+        if (time) {
+            return esc(time);
+        }
+        if (tz) {
+            return esc(tz);
+        }
+        return esc('\u2014');
     }
 
     static _diskLine(free, total) {
@@ -20941,7 +21152,7 @@ class FmCopyMovePopup extends FmPopup {
             onAfterShow() {
                 this._bindCopyMoveUi();
             },
-            maxWidth: '520px',
+            maxWidth: '560px',
             ...rest
         });
 
@@ -31181,8 +31392,8 @@ if (keyboardShortcutsBtn) {
             return slice.map(function (row) {
                 return (
                     '<li class="fm-shortcuts-item">' +
-                    '<span class="fm-shortcuts-keys">' + fmFormatShortcutKeysHtml(row[0]) + '</span>' +
                     '<span class="fm-shortcuts-desc">' + FmPopup.escapeHtml(row[1]) + '</span>' +
+                    '<span class="fm-shortcuts-keys">' + fmFormatShortcutKeysHtml(row[0]) + '</span>' +
                     '</li>'
                 );
             }).join('');
@@ -31202,16 +31413,37 @@ if (keyboardShortcutsBtn) {
             );
         }).join('');
 
-        new FmPopup({
-            title:   'Keyboard shortcuts',
+        const shortcutsPopup = new FmPopup({
+            title:   'Shortcuts',
+            className: 'fm-shortcuts-popup',
             content:
-                '<p class="fm-shortcuts-intro">These work when the file list is focused, not while typing in a field or when a dialog is open. The <strong>Page Up</strong> / <strong>Page Down</strong> step is set in Configuration. On macOS, <strong>Ctrl</strong> is Control and <strong>Alt</strong> is Option.</p>' +
+                '<input type="search" class="fm-shortcuts-search" placeholder="Search shortcuts" autocomplete="off" aria-label="Search shortcuts">' +
                 '<div class="fm-shortcuts-sheet">' + body + '</div>' +
-                '<p class="fm-shortcuts-intro fm-shortcuts-patterns">Find, Bulk rename, the Archive filter and Convert encoding accept masks and regular expressions: ' +
-                '<button type="button" class="fm-link-btn" data-fm-help="masks">Masks and regular expressions help</button></p>',
-            buttons: [{ label: 'OK', close: true, primary: true }],
-            maxWidth: '840px',
-        }).show();
+                '<p class="fm-shortcuts-footnote fm-shortcuts-patterns">Active when the file list is focused. Page Up / Page Down step comes from Configuration. On macOS, Ctrl is Control and Alt is Option. ' +
+                'Find, Bulk rename, Archive filter and Convert encoding: ' +
+                '<button type="button" class="fm-link-btn" data-fm-help="masks">masks and regular expressions help</button>.</p>',
+            buttons: [{ label: 'Close', close: true, primary: true }],
+            maxWidth: '820px',
+        });
+        shortcutsPopup.show();
+        (function bindShortcutsSearch(popup) {
+            const root = popup.el;
+            if (!root) return;
+            const input = root.querySelector('.fm-shortcuts-search');
+            if (!input) return;
+            input.addEventListener('input', function () {
+                const q = String(input.value || '').trim().toLowerCase();
+                root.querySelectorAll('.fm-shortcuts-item').forEach(function (item) {
+                    const hit = !q || String(item.textContent || '').toLowerCase().indexOf(q) !== -1;
+                    item.classList.toggle('fm-hidden', !hit);
+                });
+                root.querySelectorAll('.fm-shortcuts-section').forEach(function (sec) {
+                    const any = sec.querySelector('.fm-shortcuts-item:not(.fm-hidden)');
+                    sec.classList.toggle('fm-hidden', !any);
+                });
+            });
+            try { input.focus(); } catch (e) {}
+        })(shortcutsPopup);
     });
 }
 

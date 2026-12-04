@@ -6,7 +6,7 @@ Manage files directly from your browser — without installing WordPress, Larave
 
 ### One PHP file. No installation. No database.
 
-Current version: **1.10.0** — see [CHANGELOG.md](CHANGELOG.md)
+Current version: **1.10.1** — see [CHANGELOG.md](CHANGELOG.md)
 
 ## Why SoloFileManager?
 
@@ -237,7 +237,7 @@ The `tests/` folder is for development only (it is not included in release archi
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md). Latest: **1.10.0** — text view and edit with tabs and folder tree; MD5 / SHA-256 and compare-two-files in Get info; session reload on expiry when idle lock is off; folder-size refresh also updates file sizes; editor tree scroll on tab change.
+See [CHANGELOG.md](CHANGELOG.md). Latest: **1.10.1** — light Ubuntu-style dialogs; redesigned Shortcuts; leaner Server info; consistent Close on info dialogs; clearer Cancel buttons and single-row popup footers.
 
 ## License
 
